@@ -411,7 +411,7 @@ class Compiled(Machine):
         if index[1] & mask(4): raise Stop('index from nowhere')
         self.used_at(a)
         i = signed(index[0] & mask(4), 4)
-        if not fixed: self.inside(a, i)  # the decompiled text does not show the test of a fixed index
+        if not fixed or self.run.data.raw: self.inside(a, i)  # the decompiled text does not show the test of a fixed index
         a += 0x20 + i * self.width(k)
         if value is not None: return self.put(a, k, value)
         if op == 'ldelema': return self.push((a, 0), 'p')
@@ -689,24 +689,33 @@ class Compiled(Machine):
 
 
 def compare(library, lift, item, seed):
-    first = None
-    for guess, inside in ((True, False), (False, False), (True, True), (False, True)):
-        try: return attempt(library, lift, item, seed, guess, inside)
-        except (Differs, Stop) as e: first = first or e
-    raise first
+    def any_of(raw):
+        first = None
+        for guess, inside in ((True, False), (False, False), (True, True), (False, True)):
+            try: return attempt(library, lift, item, seed, guess, inside, raw)
+            except (Differs, Stop) as e: first = first or e
+        raise first
+    result = any_of(False)
+    if getattr(lift, 'plain', None):
+        try: any_of(True)
+        except Differs as e: raise Differs('before cleaning: ' + str(e))
+        except Stop: pass
+    return result
 
 
-def attempt(library, lift, item, seed, guess, inside=False):
+def attempt(library, lift, item, seed, guess, inside=False, raw=False):
     """inside: when one machine function stands for several methods and the original could also have read the field itself, it did."""
     from .flow import everything
     world, where = library.w, library.compiled(item[0])
     if where is None: raise Stop('not compiled')
     data = Data(world, seed)
+    data.raw = raw
     data.guess, data.special = guess, special(lift) if seed % 3 else ()
     first, result, error, values, private = original(world, data, lift)
     calls = sum(not e.free for e in first.trace)
     if seed % 2 and calls and any(s.k == 'try' for s in everything(lift.start)):
         data = Data(world, seed)
+        data.raw = raw
         data.guess, data.special = guess, special(lift) if seed % 3 else ()
         first, result, error, values, private = original(world, data, lift, seed * 7919 % calls)
     run = Run(data, first.trace)
