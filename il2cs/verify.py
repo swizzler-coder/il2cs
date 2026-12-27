@@ -121,6 +121,7 @@ class Data:
         """One byte of a value of this size and kind that starts at 'at'."""
         if self.stable(a): version = 0
         if (a, version) not in self.memory: self.fill(at, version, size, kind)
+        if (a, version) not in self.memory: self.put(a, version, 1, 0)  # behind the class of an object, which was all there was to make up
         return self.memory[a, version]
 
 
@@ -204,7 +205,7 @@ class Machine:
         if t[0] == 'ptr' or w.is_reference(t) or t[0] == 'var': return 'p'
         k = w.primitive(t)
         if k in PRIMITIVE: return PRIMITIVE[k]
-        return tuple((o, self.kind_of(x) or 'u8') for o, s, x, *_ in w.leaves(t)), w.size(t)
+        return tuple((o, self.kind_of(x) or 'u8') for o, s, x, *_ in w.leaves(t) if x != t), w.size(t)  # a struct without fields is its own only part
 
     def ckind(self, c):
         w = self.w
@@ -508,6 +509,9 @@ class Machine:
             if ta and w.is_enum(ta) and (tb == ta or b.k == 'num'): return self.kind_of(ta)
             if tb and w.is_enum(tb) and a.k == 'num': return self.kind_of(tb)
             t = self.writer.common(n, ta, tb)
+            if t is None:  # structs around a single value are compared by that value
+                only = [w.leaves(x) for x in (ta, tb) if x and x[0] == 'def' and w.is_value(x)]
+                if len(only) == 2 and len(only[0]) == 1 and only[0][0][2] == only[1][0][2] and len(only[1]) == 1: t = only[0][0][2]
             if t is None: raise Stop('comparison of unknown types')
             return self.kind_of(t)
         ka, kb = (None if x.k == 'num' and x.c in ('int', 'real') else self.kind(x) for x in n.a)
