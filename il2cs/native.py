@@ -688,6 +688,11 @@ class Native:
         if all(a == ('prim', 28) or a[0] == 'var' for a in args): return 0
         return 2 if any(a[0] == 'def' and 'FullySharedGeneric' in self.m.string(self.m.types[a[1]].name) for a in args) else 1
 
+    def preference(self, item):
+        """Which instance of a generic method reads best: one for all classes, then one for a plain number."""
+        args = item[1] + item[2]
+        return self.sharing(item), sum(a[0] != 'prim' for a in args), sum(a[0] == 'def' and self.p.type_image[a[1]] == self.p.type_image[0] for a in args), repr(args)
+
     def caught(self, handler):
         """Where the parent's frame receives the exception: (slot, counter), -1 when it does not."""
         o = self.p.bin.at(handler)
@@ -794,6 +799,7 @@ class Native:
             for a, (name, ret, args) in sorted(named.items(), key=lambda x: -called[x[0]]):
                 taken_names[name] = n = taken_names.get(name, 0) + 1
                 f.write('%X\t%s\t%s\t%s\n' % (a, name + ('__%d' % n if n > 1 else ''), ret, '\t'.join(args)))
+        reached, apart = set(), {}
         variants = open(os.path.join(folder, 'variants.tsv'), 'w', encoding='utf-8', newline='\n')  # every method behind a folded address, with its own types
         with open(os.path.join(folder, 'functions.tsv'), 'w', encoding='utf-8', newline='\n') as f, variants:
             for a, items in functions.items():
@@ -817,6 +823,17 @@ class Native:
                         if a in self.boxed: args = self.box(args, [x])
                         variants.write('%X\t%d\t%s\t%s\t%s\n' % (a, x[0], self.method_label(x[0]), ret, '\t'.join('%s %s' % y for y in args)))
                 symbols[name] = [[x[0], [self.tree(c) for c in x[1]], [self.tree(c) for c in x[2]]] for x in items]
+                if want:
+                    if same: reached.add(min(items, key=self.sharing)[0])
+                    for x in items:
+                        if p.type_image[m.methods[x[0]].declaring] not in chosen: continue
+                        if not same and self.sharing(x) == 0: reached.add(x[0])
+                        elif self.sharing(x) == 1 and not same: apart.setdefault(x[0], []).append((a, x))
+            for index, rows in sorted(apart.items()):  # generic methods that only exist for certain structs, behind folded addresses
+                if index in reached: continue
+                a, x = min(rows, key=lambda r: self.preference(r[1]))
+                ret, args = self.prototype(*x)
+                variants.write('%X\t%d\t%s\t%s\t%s\n' % (a, index, self.method_label(*x), ret, '\t'.join('%s %s' % y for y in args)))
         data = {}
         with open(os.path.join(folder, 'globals.tsv'), 'w', encoding='utf-8', newline='\n') as f:
             seen = {}

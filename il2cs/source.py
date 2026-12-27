@@ -16,7 +16,7 @@ from .lower import Unsupported
 from .names import Names
 from .program import Program
 from .tidy import Tidy
-from .world import World, cname
+from .world import Function, World, cname
 from .write import Writer
 
 STATE = {}
@@ -210,11 +210,13 @@ def natives(world, names, found):
         kind = world.primitive(t)
         if kind: return kind not in (2, 3, 14, 28)  # bool, char, string, object
         return world.is_value(t) and all(same(x[2]) for x in world.layout(t))
-    at = {int(c[0], 16): cname(c[2]) for c in world.rows(world.folder, 'functions.tsv')}
     out = {}
     for index, row in found.items():
-        s, name = names.signature(index), at.get(world.p.method_address(index))
-        if name and (s.returns == ('prim', 1) or same(s.returns)) and all(same(x[0]) for x in s.params): out[row[:2]] = name
+        s = names.signature(index)
+        if not (s.returns in (('prim', 1), ('prim', 2)) or same(s.returns)) or not all(same(x[0]) for x in s.params): continue
+        name = out[row[:2]] = 'import_%d' % index  # a name of its own: the linker folds imported functions with the methods that only pass on to them
+        returns, args = world.native.prototype(index, (), ())
+        world.functions[name] = Function(name, returns, [t.lstrip('=') for t, _ in args], [(index, (), ())], world.m)
     return out
 
 
@@ -223,7 +225,7 @@ def direct(world, text):
     for m in list(FIRST_CALL.finditer(text)):
         row = import_table(world.p, m[2])
         name = world.natives.get(row[:2]) if row else None
-        if not name or re.search(r'\b%s\s*\(' % name, text[:300]): continue
+        if not name: continue
         text, at = text.replace(m[0], ''), 0
         call = re.compile(r'\(\* ?%s\)\(' % m[1])
         while c := call.search(text, at):
@@ -268,10 +270,11 @@ def corrected(text, rows, final=False, names={}):
 
 
 def written(world, names, item, text):
-    """The lines of a method that was completed by hand: <function>.cs next to the corrections, the constructor call in a first line '// : base(…)'."""
+    """The lines of a method that was completed by hand: <function>.cs next to the corrections, the constructor call in a first line '// : base(…)'.
+    <function>.<method index>.cs is only for that method, where several share one function."""
     name = re.search(r'(\w+)\s*\(', text)
-    path = os.path.join(world.corrections, name[1] + '.cs') if name and world.corrections else ''
-    if not os.path.exists(path): return None
+    path = next((p for p in (os.path.join(world.corrections, name[1] + end) for end in ('.%d.cs' % item[0], '.cs')) if os.path.exists(p)), '') if name and world.corrections else ''
+    if not path: return None
     with open(path, encoding='utf-8') as f: lines = f.read().replace('\r\n', '\n').rstrip('\n').split('\n')
     first = ''
     if lines and re.match(r'// : (base|this)\(', lines[0]): first = lines.pop(0)[2:]
@@ -296,10 +299,25 @@ def lifted(world, names, item, text):
     except (Unsupported, ParseError, RecursionError) as e: raise Unsupported('finally block: ' + str(error or e), getattr(error or e, 'detail', ''))
 
 
+def whole_results(f, body):
+    """A result that was first taken for a bool and is then put together with the rest of its register: CONCAT71(extraout_var, b) is what the call returned."""
+    seen = {}
+    for x in walk(body):
+        if x[0] == 'call' and x[1] == ('id', 'CONCAT71') and strip_cast(x[2][0])[0] == 'id' and strip_cast(x[2][0])[1].startswith('extraout_') and strip_cast(x[2][1])[0] == 'id':
+            seen.setdefault(strip_cast(x[2][1]), []).append(x)
+    for b, rows in seen.items():
+        sets = [x[3] for x in walk(body) if x[0] == 'assign' and x[2] == b]
+        if not sets or not all(x[0] == 'call' for x in sets) or sum(x == b for x in walk(body)) != len(sets) + sum(x in rows for x in walk(body)): continue
+        body = rewrite(body, lambda t: b if t in rows else t)
+        f = f[:3] + ([('undefined8',) + tuple(d[1:]) if d[1] == b[1] else d for d in f[3]],) + tuple(f[4:])
+    return f, body
+
+
 def lifted_from(world, names, item, text):
     if world.natives and '(code *)' in text: text = direct(world, text)
     f = Parser(text, world.names).function()
     body = Cleaner((lambda kind, n: world.generic_name(item, kind, n)) if item[1] or item[2] else None, world.runtime).run(f[4])
+    f, body = whole_results(f, body)
     f = f[:3] + (list(f[3]) + sorted({('Object*', x[3][1], None) for x in walk(body) if x[0] == 'try'}), body)
     names.stand_in(item)
     l = Lift(world, names, item, expand(world, f))
@@ -389,7 +407,10 @@ def check_all(paths, assemblies, output, seeds=16, workers=6, only=None, compile
 def items(world, r):
     """The methods a decompiled function is the source of, with type parameters where the code works for all types."""
     m = world.m
-    if 'method' in r: found = [(r['method'], (), ())]
+    if 'method' in r:
+        fn = world.functions.get('shared_' + r['address'])
+        rows = [x for x in fn.items if x[0] == r['method']] if fn else []
+        found = [min(rows, key=world.native.preference) if rows else (r['method'], (), ())]
     else:
         fn = world.functions.get(cname(r['name']))
         if fn is None or fn.shared: return []
@@ -403,7 +424,7 @@ def items(world, r):
     return out
 
 
-def wanted(world, bodies, assemblies):
+def wanted(world, bodies, assemblies, others=None):
     """[(position, size, item)] of the functions whose methods belong to the chosen assemblies."""
     m, rows, at = world.m, [], 0
     chosen = {i for i, image in enumerate(m.images) if m.string(image.name)[:-4] in assemblies}
@@ -416,6 +437,8 @@ def wanted(world, bodies, assemblies):
                 if world.p.type_image[m.methods[item[0]].declaring] in chosen and m.methods[item[0]].iflags & 3 != 3 and item[0] not in world.imports: rows.append((here, len(line), item, r['name']))
     best = {}
     for r in rows: best.setdefault(r[2][0], []).append(r)
+    if others is not None:  # further instances of generic methods, for the case that the first one cannot be read
+        for i, x in best.items(): others[i] = sorted(x, key=lambda r: world.native.sharing(r[2]))[1:]
     return [min(x, key=lambda r: world.native.sharing(r[2])) for x in best.values()]
 
 
@@ -425,7 +448,8 @@ def lift_all(paths, assemblies, workers=6, report=None):
     bodies = paths[3]
     start(*paths)
     w = STATE['world']
-    rows = wanted(w, bodies, assemblies)
+    others = {}
+    rows = wanted(w, bodies, assemblies, others)
     rows.sort(key=lambda r: -r[1])
     chunks, load = [[] for _ in range(workers * 12)], 0
     for i, r in enumerate(rows): chunks[i % len(chunks)].append((r[0], r[2]))
@@ -435,6 +459,15 @@ def lift_all(paths, assemblies, workers=6, report=None):
             for index, name, result, error in part:
                 if result: done.setdefault(index, result)
                 else: errors.append((index, name, error))
+        for _ in range(4):
+            again = [(others[e[0]].pop(0), e) for e in errors if others.get(e[0])]
+            if not again: break
+            again = {r[2][0]: (r, e) for r, e in again}
+            parts = [[] for _ in range(workers * 4)]
+            for i, (r, _) in enumerate(again.values()): parts[i % len(parts)].append((r[0], r[2]))
+            for part in pool.map(chunk, [x for x in parts if x]):
+                for index, _, result, _ in part:
+                    if result: done.setdefault(index, result); errors.remove(again[index][1])
     for index, name, error in errors: done.setdefault(index, error)
     if report:
         with open(report, 'w', encoding='utf-8', newline='\n') as f:

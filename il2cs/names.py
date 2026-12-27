@@ -51,10 +51,19 @@ class Names:
         self.alias = {}
         for given, vs in ((cls, self.w.variables(self.m.types[x.declaring].container)), (own, self.w.variables(x.container))):
             for a, v in zip(given, vs):
+                if a != v and a[0] == 'prim' and a[1] != 28 and not self.mentioned(index, a): self.alias[a] = v[1]
                 if a[0] == 'def' and self.m.string(self.m.types[a[1]].name).endswith('Enum') and self.m.string(self.m.types[a[1]].ns) == 'System': self.alias[a] = v[1]
                 elif a != v and a[0] == 'def' and self.w.is_value(a) and not self.w.foreign(a[1]): self.alias[a] = v[1]  # the only code there is was made for this struct
         self.scope = [v for vs in (cls, own) for v in vs if v[0] == 'var' and self.w.constraints(v)]
         self._text = {} if self.alias or self.scope else self._usual
+
+    def mentioned(self, index, t):
+        """Do the declarations of a method or of its class use this type by itself?"""
+        x = self.m.methods[index]
+        d = self.m.types[x.declaring]
+        kinds = [self.m.fields[i].type for i in range(d.fieldStart, d.fieldStart + d.fieldCount)] if d.fieldCount else []
+        kinds += [x.returns] + [self.m.parameters[i].type for i in range(x.paramStart, x.paramStart + x.paramCount)]
+        return any(self.w.p.type(k).kind == t[1] for k in kinds)
 
     def asks(self, v):
         """What a type parameter demands, without its name."""

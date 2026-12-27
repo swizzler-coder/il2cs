@@ -460,6 +460,9 @@ class Writer:
             if inner.k == 'load' and w.size(want) > inner.v[2]:  # only its beginning was mentioned
                 wide = N('load', inner.a, (inner.v[0], inner.v[1], w.size(want)), inner.c)
                 if self.l.typ(wide) == want: return self.place(wide)
+        if inner.k == 'part' and w.is_value(want) and want[0] == 'def' and inner.v[0][0] == 'def' and inner.v[0][1] == want[1] and have[:2] != want[:2]:
+            rows = w.layout(inner.v[0])
+            if rows and not rows[0][0] and [a for a, _ in inner.v[1]] == [rows[0][1]]: return self.convert(inner.a[0], want)  # only the beginning of a whole struct was mentioned
         if w.is_reference(have) and w.is_reference(want):
             if w.derives(have, want): return self.value(n)
             text = self.wrap(self.value(n), 90)
@@ -927,6 +930,8 @@ class Writer:
                     if not self.w.is_value(t) or not self.w.layout(t) or self.w.layout(t)[0][1] != steps[i][1]: break
                     if t == want: text = self.print_place(root, steps[:i])[0]
             if text is None: text = self.place(x.a[0])[0]
+            y = bare(x.a[0])
+            if y.k == 'load' and text.endswith(')') and not y.v[0] and len(y.a) == 1 and bare(y.a[0]).k == 'call' and self.l.target(bare(y.a[0]))[0].ref: return self.value(bare(y.a[0]))[0]  # the method returned a reference
             if text.endswith(')'): raise Failure('reference to a private field of a library')
             return text
         if x.k == 'cell' and x.v.var.type and x.v.var.type[0] == 'ptr': return self.name(x.v.var)

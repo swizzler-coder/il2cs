@@ -1790,7 +1790,8 @@ class Lift:
             x = bare(n.a[0])
             if x.k == 'cell' and x.v.size != 8 or x.k == 'load' and x.v[2] != 8: return None
             rows = self.covered(x)
-            return (x, n.v[0]) if x.k == 'cell' and x.v.store.startswith('%h') or rows and len(rows) == 1 and rows[0][:2] == (0, 8) else None
+            number = x.k == 'cell' and x.v.var.size == 8 and x.v.var.lo == x.v.lo and (x.c == 'double' or x.v.var.type in (('prim', 10), ('prim', 11), ('prim', 13)))
+            return (x, n.v[0]) if number or x.k == 'cell' and x.v.store.startswith('%h') or rows and len(rows) == 1 and rows[0][:2] == (0, 8) else None
         if n.k not in ('cell', 'load') or (n.v.size if n.k == 'cell' else n.v[2]) != 4: return None
         if n.k == 'cell' and n.v.store.startswith('%h'): at = n.v.lo
         else:
