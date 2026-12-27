@@ -61,8 +61,8 @@ Target: Quest 3S (Snapdragon XR2 Gen 2, Android arm64).
   - 4,916 entries: 8 scenes in `assets/bin/Data/level0..level6.split*`, `libil2cpp.so` + `libunity.so` + `libmain.so`, `libOVRPlugin.so`, `libvrapi.so`, `libOVRLipSync.so`, `libAudioPluginOculusSpatializer.so`, `assets/Puppets.cfg`.
 
 ## Next session (device testing)
-1. **First APK is ready — work paused here per Kai.** Sideload when Quest 3S is connected (Developer Mode + USB debugging):
-   `adb install -r C:\boneworks-quest\hellopuppets\build\HelloPuppetsQuest.apk`
+1. **Build #18 is ready and not installed yet (see the last section).** Install only after the owner says so, with the Quest 3S connected (Developer Mode + USB debugging):
+   `adb install -r C:\boneworks-quest\hellopuppets\build\HelloPuppetsQuest_b18.apk`
    then `adb logcat -s Unity` for first-boot errors.
 2. Known follow-ups: some WAVs logged `FSBTool ERROR: Failed decoding audio clip` during Android reimport; `Oculus.Platform` / VoiceMod / SteamVR unused paths may throw `DllNotFound`; test boot on device and fix runtime issues scene by scene (RileysLab → MainMenu → OtherworldLogo → MeatLocker → Stage → TeaParty → RoscoChase → Credits).
 
@@ -76,7 +76,7 @@ Target: Quest 3S (Snapdragon XR2 Gen 2, Android arm64).
 
 ## Quest 3S runtime testing (Dec 23)
 
-Device: Quest 3S `340YC20G8C0394` (`panther`), Developer Mode + USB debugging enabled, `C:\asdk\platform-tools\adb.exe`.
+Device: Quest 3S (`panther`), Developer Mode + USB debugging enabled, `C:\asdk\platform-tools\adb.exe`.
 Package: `com.otherworld.puppets.quest` / `com.unity3d.player.UnityPlayerActivity`. APK: `C:\boneworks-quest\hellopuppets\build\HelloPuppetsQuest.apk`.
 
 ### Build #9 first boot (19:55)
@@ -120,7 +120,7 @@ Fixes applied:
 - AssetStudioModCLI works at `C:\boneworks-quest\tools\AssetStudioModCLI472\AssetStudioModCLI.exe` (.NET Framework build; the net10 one lacks its runtime).
 
 ### Build #13 device test (installed 22:39) — Linear color space rejected on device
-- Installed on Quest 3S (`340YC20G8C0394`), booted to MainMenu, hands + TV + red carpet lit but **the whole room was near-black** (screenshot `quest_screen13b.png`): on Android GLES3 the Linear-project lighting path does **not** reproduce the desktop-editor `diag_linear` render. Linear color space config is abandoned.
+- Installed on Quest 3S, booted to MainMenu, hands + TV + red carpet lit but **the whole room was near-black** (screenshot `quest_screen13b.png`): on Android GLES3 the Linear-project lighting path does **not** reproduce the desktop-editor `diag_linear` render. Linear color space config is abandoned.
 - GL error still present: 2472 × `GL_INVALID_OPERATION` in 50 s (~72/s, once per frame) → `m_TargetEye: 0` on render-texture cameras did not fix it.
 - On-device logcat: `Created eye textures with a "texture array" layout. The "multiview" stereo mode will be used.` (project `m_StereoRenderingPath: 1`).
 
@@ -151,7 +151,7 @@ Lighting diagnosis (editor GPU render tests, `Assets\Editor\LightDiagRender.cs`,
 - APK: `C:\boneworks-quest\hellopuppets\build\HelloPuppetsQuest.apk` (686,534,238 bytes, written 22:31). **Not yet installed** — Quest 3S was not on USB when the build finished.
 
 ### Build #16 device result + lightmap root cause (wood lobby / TV room)
-- Build #16 (`695,546,247 B`, `errors=0 warnings=1` log-less build-report warning, 11m46s) installed on Quest 3S (`340YC20G8C0394`): boots, but the wood-panelled TV lobby is **near-black** (`quest_screen16.png` whole left eye mean 3.1/1.9/0.6, max 72; `q16_x6.png` shows the room with heavy ETC1 blocking). The brick "Save Deloris" room in editor renders fine (mean 37.7/33.7/24.6).
+- Build #16 (`695,546,247 B`, `errors=0 warnings=1` log-less build-report warning, 11m46s) installed on Quest 3S: boots, but the wood-panelled TV lobby is **near-black** (`quest_screen16.png` whole left eye mean 3.1/1.9/0.6, max 72; `q16_x6.png` shows the room with heavy ETC1 blocking). The brick "Save Deloris" room in editor renders fine (mean 37.7/33.7/24.6).
 - **Root cause (editor diag `Exp8`–`Exp12`)**: the wood lobby's baked lightmap data is genuinely ~zero (its only authored light is ONE realtime spot `HallwayLight1`, int 1.4, range 5.3, pointing straight down; `Spotlight3 (3)` etc. are elsewhere). At the TV-room poses the lightmap is black (`Exp4`: lights off ≈ on), the lightmap atlas/UV2/ST/`LightingData` are all intact (`Exp7`/`Exp8`: 1121 renderers carry uv2, 936 static-batched renderers, ST valid, combined static batch meshes `Combined Mesh (root_ scene) N_M` hold full atlas UVs), and the wall ST rect is only dim (raw ~20/255). `ExpLM` "swapping lightmaps had no effect" was because the sampled contribution is ~0. `Exp6`: a uniform 0.5 grey lightmap makes the room look exactly like PCVR (`47.3/41.7/34.1`), i.e. geometry/albedo/roughness are right.
 - **PCVR reference is a lifted-black capture**: `first110.mp4` frames `t30..t42` never go below lum ~20 (p2 22, p10 26, p50 35, p90 57, p98 72 for `t38`; mean 45.6/41.2/32.9). The original desktop exe itself is dark (`orig_pc_desktop*.jpg` brick room ~13/11/4.6). No stock Unity decode reproduces the video (raw sRGB roundtrip gives ~20% in shadows).
 - **Fix applied in project (build #17 pending)**:
@@ -168,3 +168,84 @@ Lighting diagnosis (editor GPU render tests, `Assets\Editor\LightDiagRender.cs`,
 - Temporary `[HPDoor]` `UnityEngine.Debug.Log` diagnostics added in `PuppetDoorPad.cs` (`Start`, hand-in-range distance, post-`ActivateDoor` door state) for on-device logcat; remove once device-verified.
 - Build #17: **Succeeded, errors=0, warnings=3**, 11m43s, APK `C:\boneworks-quest\hellopuppets\build\HelloPuppetsQuest.apk` 695,580,141 bytes (05:07:34). Warnings = `Package missing for Virtual Reality SDK Oculus` (desktop package note) + two mobile-quality hints (`Using antialiasing on a mobile device may decrease performance severely`, `Using more than 1 pixel lights on a mobile device may decrease performance severely`) expected from `qualityLevel=3` High parity (4× MSAA, multi pixel lights). No asset/script warnings.
 - Not installed: `adb devices` empty (headset still disconnected). Ask Kai before installing. Pending device verify: build #17 look vs `pc29.jpg`/t36/t38, wood lobby, `GL_INVALID_OPERATION` spam, and the handprint door with `[HPDoor]` logcat.
+
+## Build #18 — PC lighting, shaders and shadows rebuilt from the original data (Dec 26)
+
+Goal: match the PC game exactly. Everything below was checked against the PC game's own files, and the main menu also against a capture of the real PC game from the same camera spot.
+
+### Lighting
+- **`QUEST_LIFT` and the 0.95 gain are removed.** They copied a video range error: black sits at level 17 in the reference video. The real PC game is as dark as the port was, proven by the capture.
+- **Realtime bounce light (Enlighten) restored** in MainMenu, RoscoChase and Credits. AssetRipper drops this data, and build #13 stripped the leftover tables to silence the "432 / 120 / 1288 files missing" warnings. Rebuilt from `Puppets_Data\GI\level1,6,7`:
+  - PC ships x86 (`.sse`) solver files only. They are converted to ARM (`.neo`): block tag 1 → 5, and 16 padding bytes dropped from the first `.rsc` block. Checked byte for byte against Unity's own ARM output on two test bakes (39 of 39 files identical). All 371 PC files convert.
+  - `LightingData.asset`: scene mapping, renderer ids, `lightmapIndexDynamic`, and the data archive (432 / 1288 / 120 files, the exact counts Unity expects).
+  - 175 realtime-UV meshes (`m_AdditionalVertexStreams`) restored as `<scene>/GiUv/*.asset`.
+  - Light-probe set ids had each 4-byte group reversed by the exporter; fixed.
+  - Result at the PC capture spot: average difference **2.58 → 0.80** levels of 255.
+- Baked light maps are now HDR (RGB9E5) with ASTC 4x4 direction maps, instead of re-encoded 8-bit PNGs.
+- `HallwayLight1/2` are back to the PC values (1.4 / 5.3, owner's decision Dec 26). The build #17 boost (3.5 / 7.42) made up for the missing bounce light and is about 2.3x too bright now that it works. This replaces the older "do not revert" note.
+
+### Shaders and shadows
+- `Assets/Shader/PuppetsPC/`: PC-path versions of the Standard-based shaders (full BRDF, full-precision math, PC shadow filtering, per-eye camera position in the pixel stage), used by all world, puppet and hand materials.
+- FX, TextMeshPro and decal shaders fixed for multiview. Stub shaders without stereo matrices were the likely source of the per-frame `GL_INVALID_OPERATION`. Needs a headset check.
+- Decal flicker: polygon offset and original render queues restored.
+- Textures: Android default is now ASTC. 425 textures are ASTC 4x4, 6–22 dB closer to the source than ETC2.
+
+### Other fixes
+- 112 broken WAVs decoded again and 819 clips raised to quality 0.8; all 931 import cleanly.
+- `GlobalAudioManager` "Collection was modified" exception fixed. `[HPDoor]` logging removed.
+- Scout puppet arm motion is sub-stepped at 90 Hz (PC frame rate) so the springs behave the same at lower frame rates.
+- Occlusion culling lists for MeatLocker and RoscoChase rebuilt from the PC data (1295 / 1915 renderers). The editor does not load culling data in batch mode, not even for its own bake, so this can only be proven on the headset.
+
+### Full comparison with PC
+- All 8 scenes, every engine component matched by id. The only differences are deliberate: 3 TV render cameras, and the RoscoChase reflection cube.
+- All 15,033 script components, all prefabs, controllers, timelines, 367 animation clips and 533 materials match. RileysLab and Credits, which were once re-linked by file name, link to the right files.
+
+### Known behaviour
+- A missing puppet on the selection table is original: `MainMenu.BuildStartGameTables()` hides the one whose save slot is in use.
+- Build #17 ran at 43–55 fps, limited by the GPU, at render scale 1.2.
+
+### Found by comparing the BUILT game with the PC game (not with the export)
+
+Comparing the project with a fresh AssetRipper export cannot show what the export itself dropped. Reading the finished APK and
+the PC data side by side did. Scripts (kept locally in `logs\`): `apk_full.py` (engine components per scene), `apk_mb.py`
+(script values), `apk_links.py` (mesh, material, lightmap, sound and controller each object uses), `apk_prefab.py`,
+`apk_assets.py`, `apk_mesh.py`, `apk_anim.py` (decoded motion), `ctrl_masks.py` (animator layers), `apk_glob.py` (settings).
+
+| Defect in build #17 | Cause | Fix for #18 |
+|---|---|---|
+| Riley's body is pulled out of its animation when her mouth moves; Scout's left hand never points or pushes; the puppet thumbs-up moves the wrong fingers | The export drops every animator layer mask (10 layers in 6 controllers) and the motions of synced layers | Masks rebuilt from the PC controllers (`Assets/AvatarMask`), left-hand poses linked again |
+| Moving lights blend with baked light in the wrong mode | Exported scenes had `m_MixedBakeMode: 2` (shadowmask); PC uses 0 (indirect only) | Set to 0 in all 8 scenes |
+| Every static object carries an extra vertex stream | `uvMesh` was filled in for all objects in `LightingData.asset`; PC has it on 175 only | Emptied except for those 175 |
+| Four main menu posters lose their curly quotes and apostrophes | Unity 2018 reads raw non-ASCII text in plain YAML strings one byte at a time | Written as quoted, escaped strings |
+
+Riley's mask lists 390 more bones on PC. All have weight 0, none exist in any scene or prefab and no clip moves them, so they are left out.
+
+Results on build #17: all scene script values, 3,747 prefab parts and assets, 1,468 meshes and 367 animations equal PC apart from the
+rows above, silent sounds and the realtime GI fixed earlier. The animation check was also run with shifted timing and reported 189 of 367
+clips as different, so it can fail. Physics, input, tags, audio and time settings are identical. The port runs PC's "High" quality level.
+
+### Build #18 result (Dec 26, **not installed**, not yet tested on the headset)
+- **Succeeded, errors=0, warnings=3**, 15m40s. `build\HelloPuppetsQuest_b18.apk`, 1,324,207,341 bytes, version `1.18-quest` (code 18). Build #17 is still there as `HelloPuppetsQuest.apk`.
+- The size went from 696 MB to 1.32 GB (ASTC 4x4, HDR light maps, better audio, realtime GI files). It must stay under 2 GB.
+
+The finished APK was compared with the PC game again, all 8 scenes:
+
+| Check | Result |
+|---|---|
+| Realtime GI files | All present: 258 / 768 / 72 per scene (MainMenu / RoscoChase / Credits), solver files identical to the converted PC data |
+| Lights, GI mapping, extra vertex streams | Equal to PC in every scene |
+| Culling (MeatLocker, RoscoChase) | Visibility data identical, 1295 / 1915 objects in the right slots (all empty in #17) |
+| Animator masks | Equal to PC |
+| Scripts, prefabs, animation clips | 15,033 / 3,747 / 367 compared, equal apart from 10 unused decal ids |
+| Graphics tiers | Equal to PC |
+| Shaders | All 78 PC shaders present, all with multiview |
+| Baked light maps (checked in the project) | Within 1.4 levels of 255 of the PC data, worst pixel |
+
+Differences left, all deliberate or harmless: `m_TargetEye` on 3 TV cameras, the RoscoChase reflection cube, timeline reference names nobody looks up, one binding of a removed empty timeline track.
+
+`texture2ddecoder` decodes some very bright BC6H pixels wrong (one channel jumps to white). Use Pillow (`bcn`, 6, `BC6H`) for HDR light maps.
+
+**#18 is much darker than #17, on purpose.** Average brightness at the same cameras, of 255: main menu 26.4 → 8.4, Riley's Lab 53.7 → 17.3. The main menu was checked against a capture of the running PC game. The other scenes were checked through identical data and shaders only, there is no PC capture of them.
+
+### Needs the headset
+Flicker on red things and text, the per-frame `GL_INVALID_OPERATION`, puppet smoothness, culling pop-in, realtime GI on the ARM solver, and frame rate. If it is too slow, try render scale 1.0 first (now 1.2).
