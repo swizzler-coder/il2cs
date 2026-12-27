@@ -13,13 +13,14 @@ Measured on one Unity 6000.0 game (metadata 31), three assemblies with 7,736 met
 
 | | |
 |---|---|
-| Methods written as C# | 7,604 (98.3%) |
+| Methods the tool writes as C# on its own | 7,624 (98.6%) |
+| With corrections by hand for the rest (see below) | 7,736 (100%) |
 | Compile errors in the 893 files | 0 |
-| Recovered methods that differ from the original in the built-in comparison | 0 |
-| The same comparison with the compiled C# instead | 7,584 agree, 16 differ, 4 cannot be compared |
+| Built-in comparison of the recovered code with the original | 7,723 agree, 8 differ |
+| The same comparison with the compiled C# instead | 7,694 agree, 32 differ, 5 cannot be compared |
 
 The comparison runs each function twice on made-up data, once as Ghidra decompiled it and once as it was recovered (or compiled from the C#),
-and compares calls, arguments, memory, results and exceptions. It does not start the game, and it does not prove that every case is right.
+and compares calls, arguments, memory, results and exceptions. Many of the differences left are limits of the comparison itself, not wrong code. It does not start the game, and it does not prove that every case is right.
 Methods that cannot be recovered yet are listed in `unfinished.tsv` and marked in the source.
 
 | Unity | Metadata | State |
@@ -32,8 +33,13 @@ Only Windows x86-64 games (`GameAssembly.dll`). Encrypted metadata is not suppor
 ## Next
 - The last differences between the compiled C# and the original
 - Unity 2018 function bodies
-- The remaining methods
+- The methods that still need corrections by hand
 - A Windows app, so that nobody needs the command line
+
+## Corrections by hand
+A method the tool cannot finish can be corrected in a folder `patches` next to the bodies file:
+`<Function>.patch` replaces pieces of the decompiled text (`<<<<`, old text, `====`, new text, `>>>>`), `<Function>.cs` holds a complete C# body.
+The comparison checks these methods like all others. Corrections contain a game's code, so they do not belong in this repository.
 
 ## Use
 Needs Python 3.10 or newer. Function bodies also need [Ghidra](https://github.com/NationalSecurityAgency/ghidra) and a JDK that it accepts.
@@ -53,6 +59,7 @@ Needs Python 3.10 or newer. Function bodies also need [Ghidra](https://github.co
 recovered code with the original. With `--compiled Assembly-CSharp.dll` it tests a library that was compiled from the written C#.
 
 `python -m il2cs reference` writes a reference assembly of everything outside the chosen assemblies, which the C# can be compiled against.
+Write the C# with the environment variable `IL2CS_STRIPPED=1` for that: a few members of Unity that the C# uses otherwise are missing from the game's own copy.
 
 ## Rules
 - Only use it on games you own, and follow their licence and your local law.

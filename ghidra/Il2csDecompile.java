@@ -341,6 +341,35 @@ public class Il2csDecompile extends GhidraScript {
 		return end;
 	}
 
+	/** Does nothing follow but an exception? */
+	private boolean dead(Address a) {
+		for (int k = 0; k < 4 && a != null; k++) {
+			Instruction i = currentProgram.getListing().getInstructionAt(a);
+			if (i == null) return false;
+			if (i.getFlowType().isCall()) {
+				Function f = i.getFlows().length == 1 ? getFunctionAt(i.getFlows()[0]) : null;
+				return i.getFallThrough() == null || f != null && f.hasNoReturn();
+			}
+			a = target(i) != null ? target(i) : i.getFallThrough();
+			if (i.getFlowType().isConditional()) return false;
+		}
+		return false;
+	}
+
+	/** Where a branch in the try block leaves it, as the end of a loop does; the end of one of its parts if there is a choice. */
+	private Address branch(List<Address> starts, List<Address> ends, Address to) {
+		TreeSet<Address> found = new TreeSet<>();
+		for (int k = 0; k < starts.size(); k++) for (Address a = starts.get(k); a != null && a.compareTo(ends.get(k)) < 0; ) {
+			Instruction i = currentProgram.getListing().getInstructionAt(a);
+			if (i == null) break;
+			if (i.getFlowType().isJump() && i.getFlowType().isConditional()) for (Address x : i.getFlows()) if (outside(x, starts, ends) && !dead(x)) found.add(x);
+			a = a.add(i.getLength());
+		}
+		for (Address e : ends) if (found.contains(e)) return e;
+		for (Address x : found) if (x.compareTo(to) < 0) return x;
+		return found.isEmpty() ? null : found.first();
+	}
+
 	/** Does the program stay out of the try block from here on? Pieces of it that cannot fail are not listed as part of it. */
 	private boolean outside(Address from, List<Address> starts, List<Address> ends) {
 		ArrayDeque<Address> ahead = new ArrayDeque<>(List.of(from));
@@ -395,15 +424,22 @@ public class Il2csDecompile extends GhidraScript {
 					starts.add(space.getAddress(Long.parseUnsignedLong(r.split("-")[0], 16)));
 					ends.add(space.getAddress(Long.parseUnsignedLong(r.split("-")[1], 16)));
 				}
+				List<Address> known = new ArrayList<>(starts);  // where the program goes can only be seen in code that is disassembled
+				known.addAll(ends);
+				known.add(space.getAddress(Long.parseUnsignedLong(c[0], 16)));
+				for (Address e : known) if (currentProgram.getListing().getInstructionAt(e) == null) new ghidra.app.cmd.disassemble.DisassembleCommand(e, null, true).applyTo(currentProgram, monitor);
 				Address leave = null;
 				for (Address e : ends) {
 					Instruction i = currentProgram.getListing().getInstructionAt(e);
 					if (i != null && i.getFlowType().isUnConditional() && i.getFlowType().isJump() && e.add(i.getLength()).equals(to)) leave = e;
 				}
 				if (leave != null && !outside(leave, starts, ends)) leave = null;  // a rare case that goes on in the middle of the try block
-				if (leave == null) for (int late = 0; late < 2 && leave == null; late++) for (Address e : ends) {
-					Address x = exit(e, starts, ends);
-					if (x != null && x.compareTo(to) < 0 == (late == 0) && (leave == null || late == 0 == x.compareTo(leave) > 0)) leave = x;
+				if (leave == null) for (int late = 0; late < 2 && leave == null; late++) {
+					for (Address e : ends) {
+						Address x = exit(e, starts, ends);
+						if (x != null && !dead(x) && x.compareTo(to) < 0 == (late == 0) && (leave == null || late == 0 == x.compareTo(leave) > 0)) leave = x;
+					}
+					if (leave == null && late == 0) leave = branch(starts, ends, to);
 				}
 				if (leave == null) for (Address e : ends) if (leave == null) leave = way(e, starts, ends);
 				if (leave == null) for (Address e : ends) if (e.compareTo(to) < 0) leave = e;

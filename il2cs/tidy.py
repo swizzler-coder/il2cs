@@ -405,7 +405,7 @@ class Tidy:
                 before.append(n)
             if found is not None:
                 if effect and found: return False
-                calls = any(n.k in ('call', 'pcall', 'icall', 'new', 'exchange') for n in before)
+                calls = any(n.k in ('call', 'pcall', 'icall', 'vcall', 'new', 'exchange') for n in before)
                 if (effect or heap) and calls: return False
                 if effect and any(n.k in ('load', 'statics') and not self.constant(n) for n in before): return False
                 if effect and any(n.k == 'cell' and n.v.var in touched for n in before): return False
@@ -421,7 +421,7 @@ class Tidy:
                     if y.a[0].k != 'cell' and (effect or heap): return False
                 for z in y.a:
                     for n in nodes(z):
-                        if n.k in ('call', 'pcall', 'icall', 'new', 'exchange', 'newarr') and (effect or heap): return False
+                        if n.k in ('call', 'pcall', 'icall', 'vcall', 'new', 'exchange', 'newarr') and (effect or heap): return False
                         if n.k in ('load', 'statics') and effect: return False
                         if n.k == 'cell' and (n.v.define and n.v.var in cells or n.v.var in touched): return False
         return False
@@ -479,7 +479,16 @@ class Tidy:
             use.k, use.a, use.v, use.c = 'part', [x], (t, hit[0], hit[1]), use.c
         else:
             keep = value.k in ('num', 'null') and t is not None
-            if keep: use.k, use.a, use.v = 'typed', [x], t
+            try: steps = self.l.place(use)[1] if t and t[0] == 'def' and use.k == 'cell' and not keep and x.k not in PURE else ()
+            except Failure: steps = ()
+            if steps and all(s[0] == 'f' for s in steps):  # the only field of a struct is as big as the struct
+                hit = self.w.descend(t, 0, use.v.size)
+                path = tuple(s[1:] for s in steps)
+                if hit and hit[0][:len(path)] == path or len(path) == 1: use.k, use.a, use.v, use.c = 'part', [x], (t, path, self.l.place(use)[2]), use.c
+                else: steps = ()
+            else: steps = ()
+            if steps: pass
+            elif keep: use.k, use.a, use.v = 'typed', [x], t
             else: use.k, use.a, use.v, use.c = x.k, x.a, x.v, x.c
         for m in (self.l.memo, self.l.places, self.l.chosen): m.clear()
 
@@ -625,7 +634,7 @@ class Tidy:
             if x.k == 'load':
                 root = bare(x.a[0])
                 if x.v[1] or root.k != 'cell' or not root.v.var.param or not root.v.var.type or not self.w.is_value(root.v.var.type) and root.v.var.type[0] != 'ptr' or root.v.var.param == next(iter(self.l.param), None) or root.v.var.type[0] == 'ptr' and root.v.var in self.sets: return False
-            elif x.k == 'statics' or x.k in ('call', 'icall', 'pcall', 'new'): return False
+            elif x.k == 'statics' or x.k in ('call', 'icall', 'pcall', 'vcall', 'new'): return False
         return True
 
     def beside(self, a, size, b):

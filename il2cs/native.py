@@ -3,6 +3,7 @@ import json
 import os
 import re
 import struct
+from .stubs import Stubs, leaf_size
 from .unwind import tables
 from .program import (ARRAY, CLASS, FNPTR, GENERICINST, MVAR, PTR, SZARRAY, VALUETYPE, VAR, Type)
 
@@ -200,6 +201,12 @@ class Native:
         args.append(('MethodInfo*', 'method'))
         return ret, args
 
+    def box(self, args, items):
+        """A stub is handed the boxed struct."""
+        owners = [('def', self.m.methods[x[0]].declaring, tuple(x[1])) for x in items]
+        for r in owners: self.boxes[self.struct(r) + '__Boxed'] = self.size_align(r)[0], self.ctype(r)
+        return [(self.struct(owners[0]) + '__Boxed*' if len(set(owners)) == 1 else 'void*', args[0][1])] + list(args[1:])
+
     def merged(self, items):
         """Prototype for one address. Identical functions are folded by the linker, so types they disagree on become neutral."""
         all_ = [self.prototype(*x) for x in items[:200]]
@@ -235,7 +242,7 @@ class Native:
             o = b.at(address)
             end = limit
             while end > 1 and b.data[o + end - 1] == 0xCC: end -= 1
-            return end
+            return leaf_size(b.data[o:o + end])
         while size < limit:  # follow directly adjacent chunks, skipping alignment padding
             gap = 0
             while gap < 16 and b.data[b.at(address) + size + gap] == 0xCC: gap += 1
@@ -299,6 +306,7 @@ class Native:
         exported = {'il2cpp_object_new': ('object_new', 'Object*', ['Il2CppClass* klass']),
                     'il2cpp_runtime_class_init': ('class_init', 'void', ['Il2CppClass* klass']),
                     'il2cpp_array_new_specific': ('array_new', 'void*', ['Il2CppClass* klass', 'uint length']),
+                    'il2cpp_array_new_full': ('array_new_full', 'void*', ['Il2CppClass* klass', 'ulonglong* lengths', 'void* bounds']),
                     'il2cpp_value_box': ('box', 'Object*', ['Il2CppClass* klass', 'void* value']),
                     'il2cpp_raise_exception': ('raise_exception', 'void', ['void* exception', 'MethodInfo* method']),
                     'il2cpp_object_unbox': ('unbox', 'void*', ['Object* value']),
@@ -332,7 +340,7 @@ class Native:
                                         b'ArrayTypeMismatchException', b'OverflowException') if k in texts), None)
                 if hit:
                     if t in stops: found[t] = ('raise_' + hit.decode(), 'void', [])
-                    elif runtime[0] <= t <= runtime[1]: found[t] = ('new_' + hit.decode(), 'void*', [])
+                    elif runtime[0] <= real <= runtime[1]: found[t] = ('new_' + hit.decode(), 'void*', [])
                     break
                 layer = [x for a in layer for x in self.targets(a)[0] if x not in seen][:12]
                 seen.update(layer)
@@ -375,6 +383,9 @@ class Native:
                 q = b.at(t + 13 + struct.unpack_from('<i', code, 9)[0])
                 fast = b.data[q:q + 6] if q else b''
                 if fast[:3] == b'\x66\x0F\x3A' and fast[3] in (10, 11) and fast[5] & 3 in (1, 2): name = ('floor' if fast[5] & 3 == 1 else 'ceil') + ('f' if fast[3] == 10 else '')
+            if b'\xB9\xFF\x07\x00\x00' in code and b'\x48\xBA' + b'\xFF' * 7 + b'\x7F' in code and b'\xF3\x0F\x5A\xF9' in b.data[o:o + 0x50]: name = 'atan2f'
+            half = re.match(rb'\x48\x83\xEC\x38\x0F\x29\x74\x24\x20\x48\x8D\x54\x24.\x0F\x28\xF0(?:\x0F\x57\xC9\x0F\x2F\xF1)?(\x0F\x57\xC0\xF3\x0F\x5A\xC6)?(?:\x72.)?\xE8', code, re.S)
+            if half: found[t] = ('math_ROUND', *(('float', ['float x']) if half[1] else ('double', ['double x']))); continue  # halves go to the even number
             if name:
                 kind = 'float' if name.endswith('f') and name != 'modf' else 'double'
                 found[t] = ('math_' + name, kind, [kind + ' x'] + (['double* whole'] if name == 'modf' else [kind + ' y'] if name in ('fmodf', 'atan2f') else []))
@@ -409,6 +420,9 @@ class Native:
             o = b.at(t)
             code = b.data[o:o + b.functions.get(t - b.base, 0x40)]
             if code.startswith(b'\x48\x83\xEC\x10\x4C\x89\x14\x24\x4C\x89\x5C\x24\x08\x4D\x33\xDB'): found[t] = ('stack_probe', '', [])
+            elif self.p.layout['flags'] and len(code) < 0xA0 and re.search(rb'\xF6[\x80-\x87]' + re.escape(struct.pack('<I', self.p.layout['flags'])) + rb'\x08', code) and struct.pack('<I', self.p.layout['vtable']) in code:
+                found[t] = ('interface_lookup', 'void*', ['Object* value', 'Il2CppClass* klass', 'uint slot'])
+            elif code.startswith(b'\x4C\x8B\xC1\x48\x85\xC9\x75\x03\x33\xC0\xC3\x48\x8B\x01\x0F\xB6\x8A' + struct.pack('<I', self.p.layout['depth'])): found[t] = ('isinst', 'void*', ['void* value', 'Il2CppClass* klass'])
             elif b'\xF0\x48\x0F\xB1\x11' in code[:0x18]: found[t] = ('compare_exchange', 'void*', ['void* place', 'void* value', 'void* expected'])
             elif runtime[0] <= t <= runtime[1] and len(code) < 0x50 and re.search(rb'\x48\x83\xBB..\x00\x00\x00\x75.\x48\x8B\xC3', code, re.S): found[t] = ('class_setup', 'Il2CppClass*', ['Il2CppClass* klass'])
             elif runtime[0] <= t <= runtime[1] and re.fullmatch(rb'\x40\x53\x48\x83\xEC\x20\x48\x8B\xD9\xE8....\x48\x8B\xC3\x48\x83\xC4\x20\x5B\xC3', code, re.S): found[t] = ('method_setup', 'MethodInfo*', ['MethodInfo* target'])
@@ -417,7 +431,7 @@ class Native:
             o = b.at(t)
             code = b.data[o:o + b.functions.get(t - b.base, 0x40)]
             if b'\xB0\x00\x00\x00' in code and struct.pack('<I', self.p.layout['offsets']) in code and len(code) < 0x120: found[t] = ('interface_invoke', 'ulonglong', ['ulonglong a', 'ulonglong b', 'ulonglong c', 'ulonglong d'])
-            elif len(code) <= 0x90 and re.search(rb'\x0F\xB7', code) and re.search(rb'\x48?\xFF[\xA0-\xA7\x90-\x97].?' + re.escape(struct.pack('<I', self.p.layout['vtable'])), code, re.S) \
+            elif (len(code) <= 0x90 or len(code) <= 0x240 and re.search(rb'\x44\x0F\xB7[\xD1\xD2\xD9\xDA]', code[:0x40]) and not self.targets(t)[0]) and re.search(rb'\x0F\xB7', code) and re.search(rb'\x48?\xFF[\xA0-\xA7\x90-\x97].?' + re.escape(struct.pack('<I', self.p.layout['vtable'])), code, re.S) \
                     and struct.pack('<I', self.p.layout['vtable'] + 8) in code: found[t] = ('virtual_invoke', 'ulonglong', ['ulonglong a', 'ulonglong b', 'ulonglong c', 'ulonglong d'])
         for t in [t for t, v in found.items() if v[0] == 'interface_invoke']:
             for x in self.targets(t)[0]:
@@ -700,6 +714,14 @@ class Native:
         symbols = {}
         inside = lambda items: any(p.type_image[m.methods[x[0]].declaring] in chosen for x in items)
         self.starts = sorted(set(functions) | set(p.generic_pointers))
+        self.boxed, self.boxes = set(), {}
+        if p.stubbed():
+            stubs = Stubs(self)
+            self.boxed = set(stubs.resolve(functions))
+            with open(os.path.join(folder, 'stubs.tsv'), 'w', newline='\n') as f:
+                for a, t in sorted(stubs.moved.items()): f.write('%X\t%X\n' % (a, t))
+                for a in sorted(self.boxed): f.write('%X\t0\n' % a)
+            self.starts = sorted(set(functions) | set(p.generic_pointers))
         code = [a for a, items in functions.items() if inside(items) and p.bin.at(a)]
         called, stops = self.calls(code)
         named = self.name_helpers(stops, code)
@@ -758,6 +780,7 @@ class Native:
                 index, cls, own = items[0]
                 name = base = self.method_label(index, cls, own)
                 ret, args, same = self.merged(items)
+                if a in self.boxed: args = self.box(args, items)
                 if not same: name = base = 'shared_%X' % a
                 n = 2
                 while name in taken: name, n = '%s__%d' % (base, n), n + 1
@@ -767,6 +790,7 @@ class Native:
                     for x in items:
                         if p.type_image[m.methods[x[0]].declaring] not in chosen or any(c != ('prim', 28) for c in x[1] + x[2]): continue
                         ret, args = self.prototype(*x)
+                        if a in self.boxed: args = self.box(args, [x])
                         variants.write('%X\t%d\t%s\t%s\t%s\n' % (a, x[0], self.method_label(x[0]), ret, '\t'.join('%s %s' % y for y in args)))
                 symbols[name] = [[x[0], [self.tree(c) for c in x[1]], [self.tree(c) for c in x[2]]] for x in items]
         data = {}
@@ -836,6 +860,7 @@ class Native:
                         f.write('%X\t%X\t%s\t%s\t%d-%d\t%s\t%d,%d\n' % ((a, handler, ','.join('%X' % t for t in to), ';'.join(names_), low, high, ' '.join('%X-%X' % r for r in inner)) + self.caught(handler)))
         with open(os.path.join(folder, 'types.tsv'), 'w', encoding='utf-8', newline='\n') as f:
             vt, names = p.layout['vtable'], {}
+            for name, (size, ctype) in self.boxes.items(): f.write('S\t%s\t%d\t0\t16 %s value\nT\t%s\t0\t\nV\t%s\t%d\t\n' % (name, size + 16, ctype, name, name, vt))
             while self.queue:
                 r = self.queue.pop()
                 name = self.names[r]; names[name] = self.tree(r)

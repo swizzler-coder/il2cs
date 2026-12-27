@@ -2,7 +2,7 @@
 from .lower import Access, N, Unsupported
 
 QUIET = ('num', 'null', 'text', 'class', 'method', 'typeref', 'code', 'zero', 'fieldref')
-CALLS = ('call', 'icall', 'pcall', 'new', 'throw', 'rethrow', 'fault', 'badcast', 'exchange', 'castclass', 'event')
+CALLS = ('call', 'icall', 'pcall', 'vcall', 'new', 'throw', 'rethrow', 'fault', 'badcast', 'exchange', 'castclass', 'event')
 LEAVING = ('throw', 'rethrow', 'fault', 'badcast')
 LISTS = {'if': (0, 1), 'switch': (0,), 'while': (0,), 'dowhile': (0,), 'for': (0, 1)}
 

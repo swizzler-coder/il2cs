@@ -57,12 +57,13 @@ class World:
         return self.hollow[t]
 
     def __init__(self, program, folder):
+        program.load_stubs(folder)
         self.folder, self.finals = folder, {}
         self.p, self.m, self.native = program, program.meta, Native(program)
         with open(os.path.join(folder, 'maps.json'), encoding='utf-8') as f: maps = json.load(f)
         self.types = {k: retree(v) for k, v in maps['types'].items()}
         self.builtin = self.native.builtin()
-        self.gaps, self.hollow, self.reached = {}, {}, {}
+        self.gaps, self.hollow, self.reached, self.lenient = {}, {}, {}, None  # a list there collects problems instead of stopping at the first
         self.exact, self.constructors, self.chosen, self.checking = {}, None, set(), False
         self.runtime = program._layout = {**DEFAULT, **{c[0]: int(c[1], 16) for c in self.rows(folder, 'layout.tsv')}} if os.path.exists(os.path.join(folder, 'layout.tsv')) else program.layout
         self.vtable = self.runtime['vtable']
@@ -78,7 +79,8 @@ class World:
             if c[2].startswith('shared_'):  # many empty methods share one function that only returns
                 at = program.bin.at(int(c[2][7:], 16))
                 if at is not None: self.functions[cname(c[2])].empty = program.bin.data[at:at + 3] == b'\xc2\0\0' or program.bin.data[at:at + 1] == b'\xc3'
-        for c in self.rows(folder, 'helpers.tsv'): self.helpers['il2cpp_' + c[1]] = c[2] or 'undefined8'
+        self.renamed = {}  # helpers that were recognised only after the C text was written
+        for c in self.rows(folder, 'helpers.tsv'): self.helpers['il2cpp_' + c[1]], self.renamed['sub_' + c[0]] = c[2] or 'undefined8', 'il2cpp_' + c[1]
         for c in self.rows(folder, 'types.tsv'):
             if c[0] == 'E':
                 self.enums[c[1]] = int(c[2])

@@ -1,5 +1,6 @@
 """Recovers types, finds out exactly which methods are called and simplifies the result. One Lift per function."""
 import struct
+from collections import Counter
 from .flow import Flow, Normal, clone, effects, everything, lists, nodes, reads, snapshot
 from .lower import Access, Lower, N, Unsupported
 from .world import RAW, Function
@@ -29,6 +30,13 @@ def same(a, b):
     return all(same(x, y) for x, y in zip(a.a, b.a))
 
 
+def calls_in(statements):
+    return Counter((n.k, n.v.name if n.k == 'call' else str(n.v)) for s in everything(statements) for x in s.a for n in nodes(x) if n.k in ('call', 'icall', 'pcall', 'vcall', 'new', 'exchange'))
+
+
+def clone_set(s): return N('set', [clone(x) for x in s.a], s.v, s.c)
+
+
 def bare(n):
     """Without the pointer casts, which only served C."""
     while n.k == 'cast' and (n.c.endswith('*') or n.c in ('longlong', 'ulonglong', 'undefined8')): n = n.a[0]
@@ -47,12 +55,16 @@ class Lift:
         low = Lower(world, parsed, names)
         normal = Normal()
         self.normal = normal
-        self.body = normal.body(low.statements(low.body))
+        lowered = low.statements(low.body)
+        made = calls_in(lowered) if world.checking else None
+        self.body = normal.body(lowered)
+        self.lost = made - calls_in(self.body) if world.checking else None  # calls that went missing before the comparison starts
         if low.open: self.sized(low.open)
         self.low, self.start = low, snapshot(self.body) if world.checking else None
         self.marked = False  # lifted from the text that shows the finally blocks
         self.body = self.zeros(self.boxes(self.unrolled(self.choices(self.events(self.arrays(self.body))))))
         self.parameters(low)
+        self.spared()
         self.halves_made = 0
         self.memo, self.chosen, self.places, self.alone, self.goal, self.flows, self.fresh = {}, {}, {}, set(), {}, {}, {}
         self.nodes = []  # everything the tables above know by its address stays alive, so that nothing else gets that address
@@ -193,17 +205,174 @@ class Lift:
             self.size[n] = 8 if c.endswith('*') else self.w.csize(c)
 
     # ---- structs copied by a counted loop -------------------------------------------------------
-    def unrolled(self, statements):
-        out = []
-        for s in statements:
-            if s.k in ('if', 'for', 'try'): s.v = tuple(self.unrolled(x) for x in s.v)
-            elif s.k in ('while', 'dowhile', 'switch', 'block'): s.v = self.unrolled(s.v)
+    def moved(self, loop, count, after, before=()):
+        """A loop that copies a struct block by block, with the rest copied behind it: (statements instead of it, number of statements behind it that belong to it)."""
+        env, wrote, names = {}, {}, []
+        size = self.w.csize
+
+        def place(n):
+            x = strip_numbers(n) if n.k != 'cell' else n
+            while x.k == 'cast': x = x.a[0]
+            if x.k == 'cell' and x.v.size == 8:
+                k = x.v.store, x.v.lo
+                if k not in env and (x.c or '').endswith('*') and len(names) < 2: names.append(k); env[k] = k, 0
+                p = env.get(k)
+                return p if isinstance(p, tuple) else None
+            if x.k == 'bin' and x.v == '+' and x.a[1].k == 'num':
+                p = place(x.a[0])
+                return p and (p[0], p[1] + x.a[1].v)
+            if x.k == 'addr' and x.a[0].k == 'load' and len(x.a[0].a) == 1:
+                p = place(x.a[0].a[0])
+                return p and (p[0], p[1] + x.a[0].v[0])
+            return None
+
+        def bytes_(n):
+            if n.k == 'load' and len(n.a) == 1:
+                p = place(n.a[0])
+                return p and [(p[0], p[1] + n.v[0] + i) for i in range(n.v[2])]
+            if n.k == 'cell':
+                k = n.v.store
+                rows = [env.get((k, 'byte', i)) for i in range(n.v.lo, n.v.lo + n.v.size)]
+                return rows if any(rows) else None
+            if n.k == 'cast':
+                r = bytes_(n.a[0])
+                return r and (r + [None] * 8)[:size(n.c) if n.c else len(r)]
+            if n.k == 'sub':
+                r = bytes_(n.a[0])
+                return r and r[n.v[0]:n.v[0] + n.v[1]]
+            if n.k == 'make':
+                rows = self.w.layout(n.v)
+                if not rows or len(rows) != len(n.a): return None
+                r = [None] * self.w.size(n.v)
+                for row, x in zip(rows, n.a):
+                    b = bytes_(x)
+                    if b is None: return None
+                    for i, y in enumerate(b[:self.w.size(row[2])]): r[row[0] + i] = y
+                return r
+            if n.k == 'bin' and n.v == '>>' and n.a[1].k == 'num' and not n.a[1].v % 8:
+                r = bytes_(n.a[0])
+                return r and r[n.a[1].v // 8:] + [None] * (n.a[1].v // 8)
+            return None
+
+        def run(s):
+            if s.k != 'set' or effects(s.a[1]): return False
+            to, x = s.a
+            if to.k == 'cell':
+                p, r = place(x), None
+                if p is None:
+                    r = bytes_(x)
+                    if r is None: return False
+                    for i, b in enumerate((r + [None] * 16)[:to.v.size]): env[to.v.store, 'byte', to.v.lo + i] = b
+                env[to.v.store, to.v.lo] = p
+                return True
+            if to.k == 'load' and len(to.a) == 1:
+                p, r = place(to.a[0]), bytes_(x)
+                if p is None or r is None or len(r) < to.v[2]: return False
+                for i in range(to.v[2]):
+                    b = p[1] + to.v[0] + i
+                    if wrote.get(b, (p[0], r[i])) != (p[0], r[i]): return False
+                    wrote[b] = p[0], r[i]
+                return True
+            return False
+        def foreign(s):
+            """A local that gets the value of another one, which has nothing to do with the copy, in every round."""
+            if s.k != 'set' or s.a[0].k != 'cell' or strip_numbers(s.a[1]).k != 'cell': return False
+            to, x = s.a[0].v, strip_numbers(s.a[1]).v
+            if to.store.startswith('<') or (to.store, to.lo) in names or (x.store, x.lo) in names or any(y is not s and y.a[0].k == 'cell' and y.a[0].v.store == x.store and y.a[0].v.lo < x.lo + x.size and x.lo < y.a[0].v.lo + y.a[0].v.size for y in loop): return False
+            for i in range(to.size): env.pop((to.store, 'byte', to.lo + i), None)
+            env[to.store, to.lo] = None
+            if x.store.startswith('<'): kept.append((x, set(wrote)))
+            return True
+        kept = []
+        for _ in range(count):
+            if not all(run(s) or foreign(s) for s in loop): return None
+        if not wrote or len({a for a, _ in wrote.values()}) != 1: return None
+        target = next(iter(wrote.values()))[0]
+
+        def local(k):
+            """The place on the stack that a pointer was set to."""
+            x = next((x.a[1] for x in reversed(before) if x.k == 'set' and x.a[0].k == 'cell' and (x.a[0].v.store, x.a[0].v.lo) == k), None)
+            x = strip_numbers(x) if x is not None else None
+            return x.a[0].v if x is not None and x.k in ('ref', 'addr') and x.a[0].k == 'cell' else None
+        homes = [local(target)] + [local(k) for k in names if k != target]
+        home = homes[0] is not None
+
+        checks = {}  # statement: places on the stack that must lie outside of the copied structs
+
+        def apart(v, rows, i):
+            if any(h is None for h in rows): return False
+            checks.setdefault(i, []).extend((v, h) for h in rows if h.store == v.store)
+            return True
+
+        def there(v):
+            """Is this a part of the target that has its final value already?"""
+            h = homes[0]
+            return h is not None and h.store == v.store and all(b in wrote for b in range(v.lo - h.lo, v.lo - h.lo + v.size))
+
+        def aside(s, i):
+            """Has this statement nothing to do with the copy around it?"""
+            if s.k != 'set' or s.a[0].k != 'cell' or effects(s.a[1]) or s.a[0].v.store.startswith('<') and (len(homes) < 2 or not apart(s.a[0].v, homes, i)): return False
+            if (s.a[0].v.store, s.a[0].v.lo) in names or any(env.get((s.a[0].v.store, k)) for k in range(0, 16, 4)): return False
+            for n in nodes(s.a[1]):
+                if n.k == 'cell' and (n.v.store.startswith('<') and not there(n.v) and not apart(n.v, homes[:1], i) or env.get((n.v.store, n.v.lo))): return False
+                if n.k in ('load', 'statics') and not (home and n.k == 'load' and (n.a[0].c or '').endswith('*') and not self.w.is_struct(n.a[0].c[:-1]) and not (n.a[0].c in RAW or n.a[0].c[:-1] in RAW)): return False
+            for i in range(s.a[0].v.size): env.pop((s.a[0].v.store, 'byte', s.a[0].v.lo + i), None)
+            return True
+        for v, done in kept:  # it may look at a part of the copy that is finished
+            h = homes[0]
+            if not (h is not None and h.store == v.store and all(b in done for b in range(v.lo - h.lo, v.lo - h.lo + v.size))) and not apart(v, homes[:1], -1): return None
+        used, others = 0, set()
+        for i, s in enumerate(after):
+            if run(s): used = i + 1
+            elif aside(s, i): others.add(i)
+            else: break
+        to, total = next(iter(wrote.values()))[0], len(wrote)
+        source = {b[0] for _, b in wrote.values() if b}
+        if len(source) != 1 or set(wrote) != set(range(total)): return None
+        if any(i < used and v.lo + v.size > h.lo and v.lo < h.lo + total for i, rows in checks.items() for v, h in rows): return None
+        source = source.pop()
+        if source == to or any(b != (source, i) for i, (_, b) in wrote.items()): return None
+
+        def start(k):  # the pointer as it was before the loop
+            return clone(next(n for s in loop for x in s.a for n in nodes(x) if n.k == 'cell' and (n.v.store, n.v.lo, n.v.size) == (*k, 8)))
+        a, b = start(to), start(source)
+        c = next((t for t in (x.c[:-1] for x in (a, b)) if self.w.is_struct(t) and size(t) == total), 'undefined1[%d]' % total)
+        out = [N('set', [N('load', [a], (0, (), total), c), N('load', [b], (0, (), total), c)], None, c)]
+        step = {k: env[k][1] for k in (to, source) if env.get(k)}
+        for k in (to, source):  # what the last round leaves in the locals
+            if step.get(k): out.append(N('set', [start(k), N('cast', [N('bin', [N('cast', [start(k)], None, 'longlong'), N('num', [], step[k] // count * (count - 1), 'longlong')], '+', 'longlong')], None, start(k).c)], None, start(k).c))
+        out += [clone_set(s) for s in loop if s.a[0].k == 'cell']
+        for s in out[1:]: s.was = 'spare'
+        for i, s in enumerate(after[:used]):
+            if s.a[0].k != 'cell': continue
+            out.append(clone_set(s))
+            if i not in others: out[-1].was = 'spare'
+        return out, used
+
+    def spared(self):
+        """Drops what those locals get if nobody looks at it."""
+        if any(s.k == 'set' and s.was == 'spare' for s in everything(self.body)):
+            self.flow = Flow(self.body, self.size, self.w.holes)
+            self.body = self.useful(self.body, 'spare')
+
+    def unrolled(self, statements, outer=()):
+        out, skip = [], 0
+        for at, s in enumerate(statements):
+            if skip: skip -= 1; continue
+            if s.k in ('if', 'for', 'try'): s.v = tuple(self.unrolled(x, (*outer, out) if s.k != 'for' else ()) for x in s.v)
+            elif s.k in ('while', 'dowhile', 'switch', 'block'): s.v = self.unrolled(s.v, (*outer, out) if s.k == 'block' else ())
             if s.k == 'dowhile' and all(x.k == 'set' and not effects(x.a[1]) for x in s.v) and s.a[0].k == 'bin' and s.a[0].v == '!=' and s.a[0].a[0].k == 'cell' and s.a[0].a[1].k == 'num' and not s.a[0].a[1].v:
                 c = s.a[0].a[0].v.store
                 steps = [x for x in s.v if x.a[0].k == 'cell' and x.a[0].v.store == c]
-                first = next((x for x in reversed(out) if x.k == 'set' and x.a[0].k == 'cell' and x.a[0].v.store == c), None)
+                first = next((x for rows in (out, *reversed(outer)) for x in reversed(rows) if any(y.k == 'set' and y.a[0].k == 'cell' and y.a[0].v.store == c for y in everything([x]))), None)
+                if first is not None and first.k != 'set': first = None
                 uses = sum(n.k == 'cell' and n.v.store == c for x in s.v for y in x.a for n in nodes(y))
                 if first is not None and first.a[1].k == 'num' and len(steps) == 1 and uses == 2 and steps[0].a[1].k == 'bin' and steps[0].a[1].v == '+' and steps[0].a[1].a[1].k == 'num' and steps[0].a[1].a[1].v == -1 and 0 < first.a[1].v * len(s.v) <= 600:
+                    whole = self.moved([x for x in s.v if x is not steps[0]], first.a[1].v, statements[at + 1:at + 80], out) if first.a[1].v < 64 else None
+                    if whole:
+                        out += whole[0]
+                        skip = whole[1]
+                        continue
                     for _ in range(first.a[1].v): out += [N('set', [clone(y) for y in x.a], x.v, x.c) for x in s.v if x is not steps[0]]
                     continue
             out.append(s)
@@ -505,6 +674,22 @@ class Lift:
 
     def padding(self):
         """Bytes without a type that are only handed from local to local are what lies between the fields of a struct."""
+        def room(s):
+            """Does this only fill the room between the fields of a struct?"""
+            if s.k != 'set' or s.a[0].k != 'cell' or effects(s.a[1]) or lists(s): return False
+            a, t = s.a[0].v, s.a[0].v.var.type
+            if not t or t[0] != 'def' or not self.w.is_value(t) or a.size >= a.var.size or self.w.size(t) != a.var.size: return False
+            holes = self.w.holes(t)
+            return bool(holes) and all(i in holes for i in range(a.lo - a.var.lo, a.lo - a.var.lo + a.size))
+        if any(room(s) for s in everything(self.body)):
+            def without(statements):
+                out = []
+                for s in statements:
+                    if lists(s): s.v = tuple(without(x) for x in s.v) if isinstance(s.v, tuple) else without(s.v)
+                    if not room(s): out.append(s)
+                return out
+            self.body = without(self.body)
+            return True
         dead = {v for v in self.flow.vars if v.type is None and not v.param and v.size not in (1, 2, 4)}
         moves = {}
         for s in everything(self.body):
@@ -593,7 +778,7 @@ class Lift:
                 if y.k in ('ref', 'addr') and y.a[0].k == 'cell' and y.a[0].v.size != y.a[0].v.var.size: return True
         return False
 
-    def useful(self, body):
+    def useful(self, body, only=None):
         """Without assignments whose value reaches nothing but other such assignments."""
         reads_, live, todo = {}, set(), []
 
@@ -618,7 +803,7 @@ class Lift:
             for s in statements:
                 if s.k in ('if', 'for', 'try'): s.v = tuple(sweep(x) for x in s.v)
                 elif s.k in ('while', 'dowhile', 'switch', 'block'): s.v = sweep(s.v)
-                if s.k == 'set' and s.a[0].k == 'cell' and s.a[0].v.var not in live and not (s.a[0].v.var.param and self.param.get(s.a[0].v.var.param, (0, 0, ''))[2] in ('ref', 'out')):
+                if s.k == 'set' and s.a[0].k == 'cell' and s.a[0].v.var not in live and (only is None or s.was == only) and not (s.a[0].v.var.param and self.param.get(s.a[0].v.var.param, (0, 0, ''))[2] in ('ref', 'out')):
                     if effects(s.a[1]): out.append(N('do', [s.a[1]]))
                     continue
                 out.append(s)
@@ -824,6 +1009,7 @@ class Lift:
             if n.v in ('==', '!=', '<', '>', '<=', '>=', '&&', '||'): return BOOL
             a, b = self.typ(n.a[0]), self.typ(n.a[1])
             if a == BOOL and (b == BOOL or n.a[1].k == 'num') and n.v in '&|^': return BOOL
+            if n.v == '&' and BOOL in (a, b) and all(x == BOOL or x and w.size(x) == 1 for x in (a, b)): return BOOL
             if a and w.is_enum(a) and n.v in '&|^' and (b == a or n.a[1].k == 'num'): return a
             if DOUBLE in (a, b): return DOUBLE
             if FLOAT in (a, b): return FLOAT
@@ -876,7 +1062,7 @@ class Lift:
         self.places, self.chosen, self.memo, self.nodes = {}, {}, {}, []
         self.fresh = self.first_calls()
         self.alone = {id(s.a[0]) for s in everything(self.body) if s.k == 'do'}  # calls whose result nobody uses
-        defs, loose, bits = {v: [] for v in self.flow.vars}, {v: [] for v in self.flow.vars}, {}
+        defs, loose, bits, passed = {v: [] for v in self.flow.vars}, {v: [] for v in self.flow.vars}, {}, {}
         self.goals()
         for s in everything(self.body):
             if s.k == 'set' and s.a[0].k == 'cell' and s.a[0].v.size == s.a[0].v.var.size: defs[s.a[0].v.var].append(s.a[1])
@@ -886,6 +1072,7 @@ class Lift:
                     if n.k == 'call':
                         for i, y in enumerate(n.a):
                             if y.k == 'ref' and y.a[0].k == 'cell' and y.a[0].v.size == y.a[0].v.var.size: loose[y.a[0].v.var].append((n, i))
+                            if y.k == 'cell' and y.v.agg and y.v.size == y.v.var.size: passed.setdefault(y.v.var, []).append((n, i))
         free, again, guesses = [], [], {}
         for v in self.flow.vars:
             v.type, v.byval = None, False
@@ -900,8 +1087,8 @@ class Lift:
             if whole:
                 v.type = max(dict.fromkeys(whole), key=lambda t: (whole.count(t), len(w.layout(t))))
                 calls = [x for x in defs[v] if x.k == 'call' and (x.v.shared or any(y.k == 'method' for y in x.a))]
-                if exact or not calls: continue
-                again.append((v, v.type, calls))  # shared code has the types of only one of its methods
+                if exact or not calls and v not in passed: continue
+                again.append((v, v.type, calls, passed.get(v, ()) if len(whole) == len(passed.get(v, ())) else ()))  # shared code has the types of only one of its methods
                 continue
             free.append(v)
             guess = [a.guess for a in v.accesses if a.guess and w.size(a.guess) == v.size]
@@ -922,8 +1109,8 @@ class Lift:
                 t = known or self.join(types, v.hint)
                 if t is None: t = v.hint if v.hint and v.hint[0] != 'ptr' else None
                 if t != v.type: v.type, changed = t, True
-            for v, usual, calls in again:
-                types = [t for t in map(self.typ, calls) if t and w.is_value(t) and w.size(t) == v.size]
+            for v, usual, calls, given in again:
+                types = [t for t in list(map(self.typ, calls)) + [self.wanted(*g) for g in given] if t and w.is_value(t) and t[0] != 'ptr' and w.size(t) == v.size]
                 t = usual if usual in types or not types else types[0]
                 if t != v.type: v.type, changed = t, True
             if not changed: break
@@ -1914,6 +2101,13 @@ class Lift:
             return self.edges(n, size)
         return set()
 
+    def solid(self, n):
+        """Offsets inside the small fields of a known struct: nothing is cut there because of what else lies in the same place at other times."""
+        t = n.v.var.type if n.k == 'cell' else None
+        if not t or t[0] != 'def' or not self.w.is_value(t) or not self.w.layout(t): return set()
+        at = n.v.lo - n.v.var.lo
+        return {i - at for o, s, _, _ in self.w.leaves(t) if s <= 4 for i in range(o + 1, o + s)}
+
     def edges(self, n, size):
         """Where plain fields begin and end inside a place."""
         rows = self.covered(n)
@@ -2051,7 +2245,7 @@ class Lift:
                     if x is not value and x.k == 'cell' and x.v.var.cuts: s.a[1] = value = x  # storing keeps the bits, whatever they are called
                     if not effects(value) and (self.blank(target) and not self.covered(value) or self.blank(value) and not self.covered(target)): changed = True; continue  # only padding
                     points = self.cuts(target) | self.cuts(value) if size > 1 else set()
-                    points = sorted(p for p in points if 0 < p < size)
+                    points = sorted(p for p in points - (self.solid(target) | self.solid(value) if size > 8 or value.k in ('cell', 'load') else set()) if 0 < p < size)
                     if points and size == 8 and (target.k in ('cell', 'load') and self.whole(target) or value.k in ('cell', 'load') and self.whole(value)): points = []
                     if points:
                         changed = True

@@ -237,9 +237,9 @@ class Cleaner:
 
         def risky(statements): return calls(statements, False)
 
-        def forget(rows):
-            """Without the statements that note the exception, which matter in the catch block only."""
-            def note(x): return x[0] == 'assign' and x[1] == '=' and strip_cast(x[3]) == value
+        def forget(rows, only=None):
+            """Without the statements that note the exception (in one certain local), which matter in the catch block only."""
+            def note(x): return x[0] == 'assign' and x[1] == '=' and strip_cast(x[3]) == value and only in (None, x[2])
 
             def visit(t):
                 if t[0] == 'expr' and note(t[1]): return ('drop',)
@@ -367,6 +367,8 @@ class Cleaner:
                 if calls(x, marked): raise Unsupported(why, repr(calls(x, marked))[:400])
             labels = [x[1] for y in (body, found[0], tail, after) for x in walk(y) if x[0] == 'label']
             if len(labels) != len(set(labels)): raise Unsupported('catch block with shared labels')
+            for x in [x for x in walk(body) if x[0] == 'assign' and x[1] == '=' and strip_cast(x[3]) == value]:  # noted in the try block, needed in the catch block
+                if has(found[0], x[2]) and not any(y[0] == 'assign' and y[2] == x[2] for y in walk(found[0])): raise Unsupported('catch block that lost its exception', repr(x[2]))
             body, tail, after = forget(body), forget(tail), forget(after)
             clean = lambda x: self.without(rewrite(x, lambda t: ('drop',) if t == ('expr', inside) or is_set(t, leave) else ('id', 'caught_%d' % n) if t == value else t))
             return [('try', clean(body), n, ('id', 'caught_%d' % n), clean(found[0]))] + clean(tail + after)
@@ -385,7 +387,7 @@ class Cleaner:
         held = [x[2] for x in walk(body) if x[0] == 'assign' and x[1] == '=' and (x[2][0] == 'id' or x[2][0] == 'dot' and x[2][1][0] == 'id') and strip_cast(x[3]) == value]
         for v in held:  # locals that hold nothing but the exception
             if v[0] == 'id' and all(strip_cast(x[3]) == value for x in walk(body) if x[0] == 'assign' and x[2] == v) and not any(x[0] == 'un' and x[1] == '&' and x[2] == v for x in walk(body)):
-                body = rewrite(forget(body), lambda t: value if t == v else t)
+                body = rewrite(forget(body, v), lambda t: value if t == v else t)
         body = leaving(body)
         return find(inner(body))
 
@@ -492,7 +494,7 @@ class Cleaner:
                 if name.startswith(DROPPED):
                     if e[0] == 'assign' and name.startswith('il2cpp_class_setup') and e[2] != e[3][2][0]: out.append(('expr', ('assign', '=', e[2], e[3][2][0])))
                     continue
-                if name.startswith('il2cpp_isinst') and e[0] == 'assign' and not type_global(e[3][2][1]): continue  # part of an array store check
+                if name.startswith('il2cpp_isinst') and e[0] == 'assign' and not type_global(e[3][2][1]) and any(x[0] == 'num' and x[1].lower() == '0x40' or x[0] == 'arrow' and x[2] in ('element_class', 'field_0x40') for x in walk(e[3][2][1])): continue  # part of an array store check
                 if name in RAISE: out.append(('raise', RAISE[name])); continue
                 if name.startswith('il2cpp_array_set') and e[0] == 'call':
                     out.append(('expr', ('assign', '=', ('index', ('arrow', strip_cast(e[2][0]), 'm_Items'), e[2][1]), e[2][2]))); continue

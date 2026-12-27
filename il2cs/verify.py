@@ -265,6 +265,7 @@ class Machine:
             for x, scale in zip(n.a[1:], n.v[1]):
                 v, k = self.value(x), self.kind(x)
                 k = k if isinstance(k, str) else 'i8'
+                if k[0] == 'f': k = 'i' + k[1:]  # a whole number that was kept in the place of a fraction
                 if v[1] & mask(SIZE[k]): raise Stop('index from nowhere')
                 if array:  # the test of the index is only left out of the C text
                     if late: self.later = array, v[0]
@@ -737,7 +738,23 @@ class Machine:
                 args[0] = self.raw(t.a[0]), 0, 'u8'  # it gets the target of the delegate instead of the delegate
             else: raise Stop('call of an unknown function')
         e = Event(kind, key, '%s %s' % (kind, key))
-        return self.record(e, args, 'u8')
+        return self.record(e, args, self.answers(n, kind, key) or 'u8')
+
+    def answers(self, n, kind, key):
+        """Kind of what an interface or virtual method returns in a register: a 'bool' must be false and true in turn, not the end of an address."""
+        if not self.about: return None
+        if kind == 'interface':
+            m = self.w.m
+            i = next((i for i in range(m.types[key[0]].methodStart, m.types[key[0]].methodStart + m.types[key[0]].methodCount) if m.methods[i].slot == key[1]), None)
+            if i is None: return None
+            try: t = self.about.names.signature(i, n.v[0][2] if len(n.v[0]) > 2 else ()).returns
+            except (Failure, TypeError, LookupError): return None
+            r = self.kind_of(t) if t != ('prim', 1) and t[0] != 'var' and self.w.is_value(t) else None
+        elif kind == 'virtual':
+            me = next((x for x in (n.a[1:] if n.k == 'pcall' else n.a) if x.k not in ('ref', 'addr', 'num')), None)
+            r = self.returned(me, key) if me is not None else None
+        else: return None
+        return r if r and self.width(r) <= 8 else None
 
     def follow(self, sig, args, n=None):
         run = self.run
@@ -1108,6 +1125,7 @@ def original(world, data, lift, fails=None):
 
 def compare(world, lift, seed):
     """'same', or raises Differs, or Stop when nothing can be said."""
+    if getattr(lift, 'lost', None): raise Differs('loses a call: %s' % (lift.lost,))  # the tree that is compared starts after that
     try: return attempt(world, lift, seed, True)
     except (Differs, Stop) as e:
         try: return attempt(world, lift, seed, False)

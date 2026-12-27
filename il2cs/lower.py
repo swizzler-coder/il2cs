@@ -54,6 +54,34 @@ class Lower:
         self.params = [n for _, n in params]
         self.only_buffers, self.temps, self.open = None, 0, []
         self.hidden = bool(params) and params[0][1] == '__return_storage_ptr__'
+        self.stray = {}
+        self.strays({n: (t, count) for t, n, count in local if count})
+
+    def strays(self, counted):
+        """Places on the stack without a declaration: '_x' is what starts at x but is wider, 'stack0xff…' a bare offset. What they are copied to or from tells their size."""
+        from .clean import walk
+        body = self.body
+        def stray(e): return e[0] == 'id' and e[1] not in self.local and re.match(r'_\w*Stack|stack0x', e[1])
+        found = {x[1]: None for x in walk(body) if stray(x)}
+        if not found: return
+        for n in found:
+            m = re.match(r'stack0x([0-9a-f]+)$', n)
+            at = int(m[1], 16) if m else None
+            self.stray[n] = self.storage(n.lstrip('_')) if not m else (FRAME, at - (1 << 64) if at >> 63 else at if at < 0x28 else 0x10000 + at)
+        for _ in range(3):
+            for x in walk(body):
+                if x[0] != 'assign' or x[1] != '=': continue
+                for a, b in ((x[2], x[3]), (x[3], x[2])):
+                    a = strip(a)
+                    if stray(a) and found[a[1]] is None and not stray(strip(b)):
+                        try: c = self.ctype(b)
+                        except Unsupported: continue
+                        if strip(b)[0] == 'id' and strip(b)[1] in counted: c = '%s[%d]' % counted[strip(b)[1]] if '[' not in c else c
+                        if c: found[a[1]] = c
+            for n, c in list(found.items()):
+                if c: self.local[n] = c; del found[n]
+        for n in found:
+            if n.lstrip('_') in counted: self.local[n] = '%s[%d]' % counted[n.lstrip('_')]
 
     # ---- C types --------------------------------------------------------------------------------
     def ctype(self, e):
@@ -126,6 +154,7 @@ class Lower:
     # ---- places ---------------------------------------------------------------------------------
     def storage(self, name):
         if name == '__return_storage_ptr__' and self.hidden: raise Unsupported('return buffer used as a value')
+        if name in self.stray: return self.stray[name]
         m = STACK.match(name)
         if not m: return name, 0
         if name.startswith('_') : raise Unsupported('overlapping stack name')
@@ -222,6 +251,7 @@ class Lower:
     # ---- expressions ----------------------------------------------------------------------------
     def lower(self, e):
         k = e[0]
+        if k == 'id' and e[1] == '__return_storage_ptr__' and self.hidden: return N('ref', [self.deref(e, self.returns[:-1], True, True)], None, self.returns)
         if k == 'id': return self.identifier(e[1])
         if k == 'num':
             s = e[1]
@@ -490,7 +520,7 @@ class Lower:
             if at not in (1, 2) or strip(args[at - 1])[0] != 'num': raise Unsupported('interface call form')
             call = N('icall', [low(args[at + 1])] + [self.argument(x, None) for x in args[at + 2:]], (cls(args[at]), int(strip(args[at - 1])[1], 0)), 'undefined8')
             if at == 1: return call
-            c = self.pointee(self.ctype(args[0]))
+            c = self.answer(*call.v) or self.pointee(self.ctype(args[0]))
             return N('setx', [self.deref(args[0], c, False, True), call], 'buffer', c)
         if n == 'virtual_invoke':
             at = next((i for i, x in enumerate(args[:2]) if strip(x)[0] == 'num'), None)
@@ -504,6 +534,15 @@ class Lower:
             x = [y.a[0] if y.k == 'sub' else y for y in x]
             return N('math', x, n[5:], self.w.helpers.get('il2cpp_' + n, 'double'))
         raise Unsupported('helper ' + n)
+
+    def answer(self, t, slot):
+        """C type of the struct that a method of an interface returns."""
+        d = self.w.definition(t) if t and t[0] == 'def' else None
+        for i in range(d.methodStart, d.methodStart + d.methodCount) if d and d.methodCount else ():
+            if self.w.m.methods[i].slot != slot: continue
+            r = self.names.signature(i, t[2]).returns
+            c = self.w.native.ctype(r).lstrip('=') if r[0] == 'def' and self.w.is_value(r) else None
+            return c if c and self.w.is_struct(c) and self.w.types.get(c) else None
 
     def intrinsic(self, n, args):
         c = self.ctype(('call', ('id', n), args))
@@ -528,7 +567,11 @@ class Lower:
     # ---- statements -----------------------------------------------------------------------------
     def statements(self, body):
         out = []
-        for s in body: out += self.statement(s)
+        for s in body:
+            try: out += self.statement(s)
+            except Unsupported as e:
+                if self.w.lenient is None: raise
+                self.w.lenient.append('%s %s | %s' % (e, getattr(e, 'detail', '')[:200], repr(s)[:300]))
         return out
 
     def exception(self, number):

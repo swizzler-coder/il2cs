@@ -107,8 +107,18 @@ class Names:
             self._getter[key] = out
         return self._getter[key]
 
+    def home(self, owner, field):
+        """The class that declares a field: Selectable for the m_Colors of a Button."""
+        m = self.m
+        for a in self.w.ancestry(owner):
+            if a[0] != 'def': continue
+            t = m.types[a[1]]
+            if any(m.string(m.fields[f].name) == field for f in range(t.fieldStart, t.fieldStart + t.fieldCount)): return a
+        return owner
+
     def property(self, owner, field, writing=False):
         """The property that gives (or sets) a field of a library which is not public."""
+        owner = self.home(owner, field)
         key = 'property', owner, field, writing
         if key not in self._getter:
             t, m, out = self.m.types[owner[1]], self.m, None
@@ -158,7 +168,7 @@ class Names:
                 else:
                     r = re.match(rb'(?:\x48\x8B|\x8B|\x0F\xB6|\x0F\xB7|\xF3\x0F\x10)(?:[\x41\x49](.)|[\x81\x89](....)|([\x01\x09]))\xC3', code, re.S)
                     small, big = (r[1], r[2]) if r else (None, None)
-                if r and (small[0] if small else int.from_bytes(big, 'little') if big else 0) == row[0]: out = name
+                if r and (small[0] if small else int.from_bytes(big, 'little') if big else 0) == row[0] + self.p.header(i): out = name
             self._getter[key] = out
         return self._getter[key]
 
@@ -175,7 +185,7 @@ class Names:
                 m = re.match(rb'(?:\x48\x89|\x66\x89|\x89|\x88)(?:\x51(.)|\x91(....)|(\x11))\xC3|\xF3\x0F\x11(?:\x49(.)|\x89(....)|(\x09))\xC3', b.data[b.at(a):b.at(a) + 16], re.S)
                 if m:
                     small, big = m[1] or m[4], m[2] or m[5]
-                    rows.setdefault(small[0] if small else int.from_bytes(big, 'little') if big else 0, self.m.string(x.name))
+                    rows.setdefault((small[0] if small else int.from_bytes(big, 'little') if big else 0) - self.p.header(index), self.m.string(x.name))
             self._getter[key] = rows
         return self._getter[key]
 
@@ -193,6 +203,6 @@ class Names:
                 m = re.match(rb'(?:\x48\x8B|\x8B|\x0F\xB6|\x0F\xB7|\xF3\x0F\x10|\xF2\x0F\x10|\x48\x0F\xBE|\x0F\xBE)(?:([\x41\x49])(.)|([\x81\x89])(....)|([\x01\x09]))\xC3', code, re.S)
                 if m:
                     at = m[2][0] if m[1] else int.from_bytes(m[4], 'little') if m[3] else 0
-                    rows.setdefault(at, self.m.string(x.name))
+                    rows.setdefault(at - self.p.header(index), self.m.string(x.name))
             self._getter[owner] = rows
         return self._getter[owner]

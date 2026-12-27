@@ -1,5 +1,6 @@
 """Writes complete C# files: declarations from the metadata, bodies from the lifted functions. Uses several processes."""
 import collections
+import glob
 import json
 import os
 import re
@@ -27,6 +28,8 @@ def start(binary, metadata, native, bodies, assemblies=(), compiled=()):
     w.chosen = {i for i, image in enumerate(w.m.images) if w.m.string(image.name)[:-4] in assemblies}
     w.extra = helpers(bodies)
     w.finals = finals(w, bodies)
+    w.corrections = os.path.join(os.path.dirname(os.path.abspath(bodies)), 'patches')
+    w.patches = corrections(w.corrections)
     names = Names(w)
     where = constructors(w, bodies)
 
@@ -171,9 +174,41 @@ def finals(world, bodies):
     return out
 
 
+def corrections(folder):
+    """{function: [(kind, old text, new text)]} from <function>.patch files: corrections by hand for code that cannot be recovered as it is.
+    A file has blocks '<<<<', old text, '====', new text, '>>>>'. '<<<< all' changes every place, '<<<< finally' the text that shows the finally blocks."""
+    out = {}
+    for path in glob.glob(os.path.join(glob.escape(folder), '*.patch')):
+        with open(path, encoding='utf-8') as f: text = f.read().replace('\r\n', '\n')
+        out[os.path.basename(path)[:-6]] = re.findall(r'^<<<<[ ]?(\w*)\n(.*?)\n?^====\n(.*?)\n?^>>>>', text, re.S | re.M)
+    return out
+
+
+def corrected(text, rows, final=False, names={}):
+    if names and 'sub_' in text: text = re.sub(r'\bsub_[0-9A-F]+\b', lambda m: names.get(m[0], m[0]), text)
+    for kind, old, new in rows:
+        if (kind == 'finally') != final and kind != 'both': continue
+        n = text.count(old)
+        if not old or not n or n > 1 and kind != 'all': raise Unsupported('correction that fits %d times' % n, old[:100])
+        text = text.replace(old, new)
+    return text
+
+
+def written(world, names, item, text):
+    """The lines of a method that was completed by hand: <function>.cs next to the corrections, the constructor call in a first line '// : base(…)'."""
+    name = re.search(r'(\w+)\s*\(', text)
+    path = os.path.join(world.corrections, name[1] + '.cs') if name and world.corrections else ''
+    if not os.path.exists(path): return None
+    with open(path, encoding='utf-8') as f: lines = f.read().replace('\r\n', '\n').rstrip('\n').split('\n')
+    first = ''
+    if lines and re.match(r'// : (base|this)\(', lines[0]): first = lines.pop(0)[2:]
+    return first, lines, [], set()
+
+
 def lifted(world, names, item, text):
     """The statements of one function in their final form, or raises."""
-    try: l, error = lifted_from(world, names, item, text), None
+    rows = world.patches.get((re.search(r'(\w+)\s*\(', text) or [None, None])[1], ())
+    try: l, error = lifted_from(world, names, item, corrected(text, rows, False, world.renamed)), None
     except (Unsupported, ParseError, RecursionError) as e: l, error = None, e
     name = l.low.name if l else (re.search(r'(\w+)\s*\(', text) or [None, None])[1]
     if name not in world.finals: 
@@ -182,7 +217,7 @@ def lifted(world, names, item, text):
     count, shown = world.finals[name]
     if l and sum(s.k == 'foreach' for s in everything(l.body)) >= count: return l  # nothing is missing
     try:
-        l = lifted_from(world, names, item, shown)
+        l = lifted_from(world, names, item, corrected(shown, rows, True, world.renamed))
         l.marked = True
         return l
     except (Unsupported, ParseError, RecursionError) as e: raise Unsupported('finally block: ' + str(error or e), getattr(error or e, 'detail', ''))
@@ -200,6 +235,8 @@ def lifted_from(world, names, item, text):
 
 def lift(world, names, item, text):
     """(constructor call, lines, field initialisers at the start of the lines, members it needs access to) of one function, or raises."""
+    ready = written(world, names, item, text)
+    if ready: return ready
     w = Writer(lifted(world, names, item, text))
     first, lines = w.body('')
     return first, lines, w.inits, w.reach

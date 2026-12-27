@@ -1,4 +1,5 @@
 """Joins the metadata with the compiled binary: type table, method addresses, field offsets, constants."""
+import os
 import re
 import struct
 from collections import namedtuple
@@ -26,7 +27,7 @@ Type = namedtuple('Type', 'kind data attrs byref')
 class Program:
     def __init__(self, binary, metadata):
         self.meta, self.bin = Metadata(metadata), PE(binary)
-        self._names, self._types, self._layout = {}, {}, None
+        self._names, self._types, self._layout, self.moved = {}, {}, None, {}
         self.old = self.meta.version < 24.2  # everything in one big table, before each assembly got its own
         self.byref_bit = 0x40 if self.meta.version < 27.2 else 0x20
         self._find_metadata_registration()
@@ -185,7 +186,30 @@ class Program:
         return s
 
     # ---- members --------------------------------------------------------------------------------
+    def load_stubs(self, folder):
+        """Struct methods of older versions are listed by stubs; native found the methods themselves."""
+        path = os.path.join(folder, 'stubs.tsv')
+        if os.path.exists(path):
+            for line in open(path): a, b = line.split(); self.moved[int(a, 16)] = int(b, 16)
+
+    def header(self, index):
+        """Bytes in front of the struct that a method's code is handed: a stub without its method gets the boxed struct."""
+        return 0x10 if self.moved.get(self.listed_address(index)) == 0 else 0
+
+    def stubbed(self):
+        """Do the tables list struct methods by stubs that skip the header of a boxed struct?"""
+        m, n = self.meta, 0
+        for i, x in enumerate(m.methods):
+            if m.types[x.declaring].bits & 1 and not x.flags & 0x10:
+                o = self.bin.at(self.listed_address(i))
+                n += o is not None and self.bin.data[o:o + 5] == b'\x48\x83\xC1\x10\xE9'
+        return n > 20
+
     def method_address(self, index):
+        a = self.listed_address(index)
+        return self.moved.get(a) or a
+
+    def listed_address(self, index):
         m = self.meta.methods[index]
         if self.old: return self.method_pointers[m.methodIndex] if m.methodIndex >= 0 else 0
         table = self.modules.get(self.meta.string(self.meta.images[self.type_image[m.declaring]].name))
@@ -226,7 +250,8 @@ class Program:
         for spec, pointer, *_ in struct.iter_unpack('<%di' % width, self.bin.data[o:o + 4 * width * count]):
             method, cls, own = self.method_specs[spec]
             if 0 <= pointer < len(self.generic_pointers):
-                yield (self.generic_pointers[pointer], method,
+                a = self.generic_pointers[pointer]
+                yield (self.moved.get(a) or a, method,
                        self.inst_args(self.generic_insts[cls]) if cls >= 0 else [],
                        self.inst_args(self.generic_insts[own]) if own >= 0 else [])
 

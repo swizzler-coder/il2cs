@@ -11,6 +11,14 @@ from .names import CHAR, legal
 from .outline import OPERATORS, Outline, quote, short_float
 from .tidy import LEAVE, negate
 
+PUBLIC = {  # the public members of Unity and .NET that do nothing but call these private ones
+    ('UnityEngine.Renderer', 'GetMaterial'): ('get', 'material'), ('UnityEngine.Renderer', 'SetMaterial'): ('set', 'material'), ('UnityEngine.Renderer', 'GetSharedMaterial'): ('get', 'sharedMaterial'),
+    ('UnityEngine.Renderer', 'GetMaterialArray'): ('get', 'materials'), ('UnityEngine.Renderer', 'SetMaterialArray'): ('set', 'materials'), ('UnityEngine.Renderer', 'GetSharedMaterialArray'): ('get', 'sharedMaterials'),
+    ('UnityEngine.Transform', 'set_parentInternal'): ('call', 'SetParent'), ('UnityEngine.Material', 'SetTextureImpl'): ('call', 'SetTexture'), ('UnityEngine.Material', 'SetFloatImpl'): ('call', 'SetFloat'),
+    ('UnityEngine.Input', 'GetKeyInt'): ('call', 'GetKey'), ('UnityEngine.Input', 'GetKeyDownInt'): ('call', 'GetKeyDown'), ('UnityEngine.Input', 'GetKeyUpInt'): ('call', 'GetKeyUp'),
+    ('UnityEngine.RenderTexture', 'SetActive'): ('set', 'active'), ('UnityEngine.GameObject', 'Internal_AddComponentWithType'): ('call', 'AddComponent'),
+    ('UnityEngine.Quaternion', 'Internal_FromEulerRad'): ('call', 'EulerRotation'), ('UnityEngine.Quaternion', 'Internal_ToAxisAngleRad'): ('on', 'ToAxisAngle'),
+    ('System.Collections.Generic.List', 'AddWithResize'): ('call', 'Add')}
 LEVEL = {'*': 80, '/': 80, '%': 80, '+': 75, '-': 75, '<<': 70, '>>': 70, '<': 65, '>': 65, '<=': 65, '>=': 65, '==': 60, '!=': 60, '&': 55, '^': 50, '|': 45, '&&': 40, '||': 35}
 WIDER = {4: (6, 8, 10, 12, 13), 5: (6, 7, 8, 9, 10, 11, 12, 13), 6: (8, 10, 12, 13), 7: (8, 9, 10, 11, 12, 13), 8: (10, 12, 13), 9: (10, 11, 12, 13), 10: (12, 13), 11: (12, 13), 12: (13,), 3: (7, 8, 9, 10, 11, 12, 13)}
 MATHF = {'sinf': 'Sin', 'cosf': 'Cos', 'tanf': 'Tan', 'asinf': 'Asin', 'acosf': 'Acos', 'atanf': 'Atan', 'atan2f': 'Atan2', 'sqrtf': 'Sqrt', 'powf': 'Pow', 'logf': 'Log', 'log10f': 'Log10', 'expf': 'Exp', 'floorf': 'Floor', 'ceilf': 'Ceil'}
@@ -19,6 +27,7 @@ FAULT = {'null': 'System.NullReferenceException', 'index': 'System.IndexOutOfRan
 SHORT = {2: 'flag', 3: 'c', 8: 'num', 9: 'num', 10: 'num', 11: 'num', 12: 'num', 13: 'num', 14: 'text', 28: 'obj', 5: 'b', 4: 'b', 6: 'num', 7: 'num', 24: 'ptr', 25: 'ptr'}
 
 
+STRIPPED = bool(os.environ.get('IL2CS_STRIPPED'))  # only what is left of the libraries in the game, for compiling against that
 OPEN = bool(os.environ.get('IL2CS_OPEN'))  # print private fields of libraries anyway, to see what is left
 
 
@@ -222,6 +231,15 @@ class Writer:
             if s.k == 'foreach' and s.c.v.var not in self.loops: raise Failure('loop variable used after its loop')
 
     def name(self, v):
+        try: return self._name(v)
+        except Unsupported as e:
+            if self.w.lenient is None: raise
+            if v not in self.local:
+                self.w.lenient.append('%s %s' % (e, getattr(e, 'detail', '')[:400]))
+                self.local[v] = 'UNKNOWN%d' % len(self.local)
+            return self.local[v]
+
+    def _name(self, v):
         if v.param:
             if v.param in self.l.param: return self.l.param[v.param][1]
             raise Failure('value from an unnamed parameter')
@@ -257,7 +275,9 @@ class Writer:
             try: out += self.statement(s, pad, i == len(statements) - 1)
             except Unsupported as e:
                 if not getattr(e, 'detail', ''): e.detail = repr(s)[:700]
-                raise
+                if self.w.lenient is None: raise
+                self.w.lenient.append('%s %s' % (e, e.detail[:400]))
+                out.append(pad + '/* ????? %s */' % str(e).replace('*/', ''))
         return out
 
     def braces(self, body, pad):
@@ -409,6 +429,10 @@ class Writer:
     def convert(self, n, want):
         w = self.w
         if n.k == 'typed' and want == BOOL and n.a[0].k in ('num', 'null', 'zero'): return self.constant(N('num', [], n.a[0].k == 'num' and bool(n.a[0].v)), BOOL)
+        if n.k == 'typed' and n.a[0].k == 'num' and want and w.primitive(n.v) in (12, 13) and w.primitive(want) not in (None, 2, 12, 13):  # the bits of a fraction
+            size, x = w.size(n.v), n.a[0].v
+            if w.size(want) != size and x: raise Failure('bits of another size')
+            return self.constant(N('num', [], int.from_bytes(struct.pack('<f' if size == 4 else '<d', x), 'little') if isinstance(x, float) else x), want)
         if n.k == 'typed': return self.convert(n.a[0], want if want and (w.is_reference(want) or n.a[0].k == 'null' or w.is_enum(want)) else n.v)
         if n.k == 'num': return self.constant(n, want)
         if n.k == 'null' and want and want[0] == 'var': return 'default', 100
@@ -649,6 +673,9 @@ class Writer:
                 t = self.common(n, ta, tb)
             if t is None: raise Failure('comparison of unknown types')
             if t == BOOL and op == '^' and b.k == 'num': return self.value(negate(self.l, a)) if b.v else self.value(a)
+            if op == '&' and t == BOOL and ta != tb and None not in (ta, tb) and a.k != 'num' and b.k != 'num':  # one bit of a number
+                bit = lambda x, tx, l: self.give(x, BOOL, l) if tx == BOOL else '(%s & 1) != 0' % self.wrap(self.value(x), 55)
+                return '%s & %s' % (bit(a, ta, level), bit(b, tb, level + 1)), level
             return '%s %s %s' % (self.give(a, t, level), op, self.give(b, t, level + 1)), level
         t = self.l.typ(n)
         if t is None: raise Failure('arithmetic on unknown types')
@@ -756,7 +783,7 @@ class Writer:
             if full == 'System.Collections.Generic.List' and name == '_size': return 'Count'
             if full.startswith('Unity') and self.names.constant(owner[1], name): return self.names.constant(owner[1], name)
             if full == 'System.Nullable': return {'hasValue': 'HasValue', 'value': 'Value'}[name]
-            if self.w.foreign(owner[1]):
+            if self.w.foreign(owner[1]) or self.w.is_reference(owner) and self.w.foreign(self.names.home(owner, name)[1]):
                 known = self.names.property(owner, name, writing)
                 if known: return legal(known.rsplit('.', 1)[-1])
                 if self.hidden(owner, name, writing) and not OPEN: raise Failure('private field %s of a library' % name, self.names.type(owner))
@@ -776,7 +803,9 @@ class Writer:
 
     def hidden(self, owner, name, writing=False):
         """Is this a field of a library that other code cannot name, not even through a property?"""
-        if owner[0] != 'def' or not self.w.foreign(owner[1]) or name[0] == '<' and not writing: return False
+        if owner[0] != 'def': return False
+        if self.w.foreign(owner[1]) or self.w.is_reference(owner): owner = self.names.home(owner, name)
+        if not self.w.foreign(owner[1]) or name[0] == '<' and not writing: return False
         key = owner, name, writing
         if key not in self.secret:
             m, d, full = self.w.m, self.w.m.types[owner[1]], self.w.p.full_name(owner[1]).split('<')[0]
@@ -918,6 +947,13 @@ class Writer:
                 if head == 'this' and sig.flags & 0x40 and n.v.name.startswith(('shared', owner)) is False: pass
                 if head == 'this' and sig.flags & 0x40 and not getattr(n, 'virtual', False) and sig.owner != self.l.sig.owner and sig.owner in w.ancestry(self.l.sig.owner) and self.overridden(sig): head = 'base'
         kind = self.names.accessor(sig.index)
+        if sig.owner[0] == 'def' and w.foreign(sig.owner[1]) and m.methods[sig.index].flags & 7 == 1:  # a public member of the library that the compiler copied into its caller
+            word, name = PUBLIC.get((w.p.full_name(sig.owner[1]).split('<')[0], sig.name), (None, None))
+            if STRIPPED and name in ('EulerRotation', 'ToAxisAngle'): word = None
+            if word == 'get': return '%s.%s' % (head, name), 100
+            if word == 'set': return '%s.%s = %s' % (head, name, self.give(self.inner(given[0]), sig.params[0][0])), 0
+            if word == 'call': return '%s.%s(%s)' % (head, name, ', '.join(self.arguments(sig, given))), 100
+            if word == 'on' and args[0].k not in ('num', 'null'): return '%s.%s(%s)' % (self.give(args[0], sig.params[0][0], 100), name, ', '.join(self.arguments(sig, given)[1:])), 100
         self.met(sig.index, sig.owner, sig.static or head in ('this', 'base'))
         prefix = '' if head == 'this' and not (kind and legal(kind[1]) in self.taken or legal(sig.name) in self.taken) else head + '.'
         if kind:
