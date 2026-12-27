@@ -78,6 +78,7 @@ class World:
         for c in self.rows(folder, 'catches.tsv'):
             if c[2] and c[3]: self.catches[len(self.catches) + 1] = c[3].split(';')[0]
         self.global_type, self.functions, self.helpers, self.structs, self.arrays, self.enums, self.enum_value = {}, {}, {}, {}, {}, {}, {}
+        self.unsigned_enums = set()  # the C code compares an enum without negative values as an unsigned number, unless it says (int)
         for c in self.rows(folder, 'globals.tsv'): self.global_type[cname(c[1])] = c[2]
         for c in self.rows(folder, 'functions.tsv'):
             items = [(i, tuple(map(retree, cls)), tuple(map(retree, own))) for i, cls, own in maps['functions'][c[2]]]
@@ -93,6 +94,7 @@ class World:
                 for x in c[3:]:
                     k, _, v = x.rpartition('=')
                     if k: self.enum_value.setdefault(c[1] + '_' + k, (c[1], int(v)))
+                if not any(x.rpartition('=')[2].startswith('-') for x in c[3:]): self.unsigned_enums.add(c[1])
             elif c[0] in 'ST':
                 fields = {} if c[0] == 'T' or c[3] == '1' else {'klass': (0, c[1] + '_c*'), 'monitor': (8, 'void*')}
                 for x in c[4 if c[0] == 'S' else 3:]:

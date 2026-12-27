@@ -504,12 +504,14 @@ class Machine:
             if any(t and (w.is_reference(t) or t[0] in ('ptr', 'class')) for t in (ta, tb)) and n.v in ('==', '!='): return 'p'
             ta, tb = strip(ta), strip(tb)
             if ('prim', 2) in (ta, tb): return 'b'
+            if n.v in ('<', '>', '<=', '>=') and (w.is_enum(ta) or w.is_enum(tb)) and l.unsigned(n): return self.kind_of(self.writer.common(n, ta, tb))
             if ta and w.is_enum(ta) and (tb == ta or b.k == 'num'): return self.kind_of(ta)
             if tb and w.is_enum(tb) and a.k == 'num': return self.kind_of(tb)
             t = self.writer.common(n, ta, tb)
             if t is None: raise Stop('comparison of unknown types')
             return self.kind_of(t)
         ka, kb = (None if x.k == 'num' and x.c in ('int', 'real') else self.kind(x) for x in n.a)
+        ka, kb = ('u' + k[1:] if isinstance(k, str) and k[0] == 'i' and x.c in self.w.unsigned_enums and n.v in ('<', '>', '<=', '>=') else k for k, x in zip((ka, kb), n.a))
         if ka is None or kb is None: return ka or kb or ('f4' if any(isinstance(x.v, float) for x in n.a) else 'i8')
         for f in ('f8', 'f4'):
             if f in (ka, kb): return f

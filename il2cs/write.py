@@ -680,6 +680,7 @@ class Writer:
             if ta and tb and w.is_reference(ta) and w.is_reference(tb): return '(object)%s %s (object)%s' % (self.wrap(self.value(a), 90), op, self.wrap(self.value(b), 90)), level
         if op in LEVEL and level in (60, 65) or op in '&|^' and BOOL in (ta, tb):
             if BOOL in (ta, tb): t = BOOL
+            elif level == 65 and (w.is_enum(ta) or w.is_enum(tb)) and self.l.unsigned(n): t = self.common(n, ta, tb)
             elif ta and w.is_enum(ta) and (tb == ta or b.k == 'num'): t = ta
             elif tb and w.is_enum(tb) and a.k == 'num': t = tb
             else:
@@ -716,7 +717,7 @@ class Writer:
             a, b = self.l.promoted(a), self.l.promoted(b)
             if a is None or b is None: return a or b
             r = a if self.w.size(a) >= self.w.size(b) else b
-        if n.v in ('<', '>', '<=', '>=') and self.w.primitive(r) not in (12, 13, 3) and not self.w.is_enum(r):
+        if n.v in ('<', '>', '<=', '>=') and self.w.primitive(r) not in (12, 13, 3) and (not self.w.is_enum(r) or self.l.unsigned(n)):
             r = self.l.promoted(r)
             wide = self.w.size(r) == 8
             r = (('prim', 11) if wide else UINT) if self.l.unsigned(n) else (('prim', 10) if wide else INT)

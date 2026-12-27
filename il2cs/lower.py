@@ -374,7 +374,7 @@ class Lower:
 
     def unsigned(self, n):
         """Does C do this operation without signs?"""
-        ranks = [(self.w.csize(x.c), x.c.startswith(('u', 'byte')) and not x.c.endswith('*')) for x in n.a[:1 if n.v in ('<<', '>>') else 2] if x.k != 'num']
+        ranks = [(self.w.csize(x.c), (x.c.startswith(('u', 'byte')) or x.c in self.w.unsigned_enums) and not x.c.endswith('*')) for x in n.a[:1 if n.v in ('<<', '>>') else 2] if x.k != 'num']
         size = max([s for s, _ in ranks] + [4])
         return any(u and s == size for s, u in ranks)
 
