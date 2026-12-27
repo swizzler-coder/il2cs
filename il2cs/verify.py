@@ -60,6 +60,7 @@ class Data:
         self.fixed = set()  # what never changes: readonly static fields
         self.seed, self.guess = seed, True  # do calls change what an unclear argument points at?
         self.special = ()  # the numbers that the code asks for
+        self.raw = False  # compare with the code before its checks were taken out
 
     def tag(self, key):
         if key not in self.tags:
@@ -263,7 +264,12 @@ class Machine:
             if a < 0x10000:
                 if not late: raise Thrown('null')
                 a = -1 << 40
-            array = a if n.v[1] and 0x20 <= n.v[0] < 0x20 + n.v[1][0] and self.kind(strip_numbers(n.a[1])) != 'b' and HEAP <= a < FRAME and a % STEP == 0 else None
+            array = a if n.v[1] and 0x20 <= n.v[0] and (n.v[0] < 0x20 + n.v[1][0] or self.l and self.run.data.raw and len(n.v[1]) == 1) and self.kind(strip_numbers(n.a[1])) != 'b' and HEAP <= a < FRAME and a % STEP == 0 else None
+            if self.l and self.run.data.raw and not n.v[1] and n.v[0] >= 0x20 and HEAP <= a < FRAME and a % STEP == 0:  # an element whose number is known
+                t = self.l.typ(n.a[0])
+                if t and t[0] == 'array':
+                    if late: self.later = a, (n.v[0] - 0x20) // self.w.size(t[1])
+                    else: self.inside(a, (n.v[0] - 0x20) // self.w.size(t[1]))
             a += n.v[0]
             for x, scale in zip(n.a[1:], n.v[1]):
                 v, k = self.value(x), self.kind(x)
@@ -271,8 +277,9 @@ class Machine:
                 if k[0] == 'f': k = 'i' + k[1:]  # a whole number that was kept in the place of a fraction
                 if v[1] & mask(SIZE[k]): raise Stop('index from nowhere')
                 if array:  # the test of the index is only left out of the C text
-                    if late: self.later = array, v[0]
-                    else: self.inside(array, v[0])
+                    at = v[0] + (n.v[0] - 0x20) // scale
+                    if late: self.later = array, at
+                    else: self.inside(array, at)
                     array = None
                 a += (v[0] if k == 'p' else decode(v[0], k)) * scale
             return a & mask(8) if a > 0 else 0
@@ -1101,7 +1108,8 @@ def strip(n):
 
 def original(world, data, lift, fails=None):
     """Runs the decompiled form. Returns (trace, result, exception, writes, private memory)."""
-    low, run = lift.low, Run(data)
+    shown = getattr(lift, 'plain', None) if data.raw else None
+    low, run = shown.low if shown else lift.low, Run(data)
     run.fails = fails
     m = Machine(world, run, None, low)
     m.names, m.about = lift.names, lift
@@ -1125,7 +1133,7 @@ def original(world, data, lift, fails=None):
         run.write(a, m.width(kind), (v, 0))
     result, error = None, None
     try:
-        r = m.block(lift.start)
+        r = m.block(shown.start if shown else lift.start)
         if r is not None and r[0] == 'return': result = r[1]
     except Thrown as e: error = e.args[0]
     except Stop as e:
@@ -1137,10 +1145,17 @@ def original(world, data, lift, fails=None):
 def compare(world, lift, seed):
     """'same', or raises Differs, or Stop when nothing can be said."""
     if getattr(lift, 'lost', None): raise Differs('loses a call: %s' % (lift.lost,))  # the tree that is compared starts after that
-    try: return attempt(world, lift, seed, True)
-    except (Differs, Stop) as e:
-        try: return attempt(world, lift, seed, False)
-        except (Differs, Stop): raise e
+    def either(raw):
+        try: return attempt(world, lift, seed, True, raw)
+        except (Differs, Stop) as e:
+            try: return attempt(world, lift, seed, False, raw)
+            except (Differs, Stop): raise e
+    result = either(False)
+    if getattr(lift, 'plain', None):
+        try: either(True)
+        except Differs as e: raise Differs('before cleaning: ' + str(e))
+        except Stop: pass
+    return result
 
 
 def special(lift):
@@ -1158,13 +1173,15 @@ def special(lift):
     return lift.special
 
 
-def attempt(world, lift, seed, guess):
+def attempt(world, lift, seed, guess, raw=False):
     data = Data(world, seed)
+    data.raw = raw
     data.guess, data.special = guess, special(lift) if seed % 3 else ()
     first, result, error, values, private = original(world, data, lift)
     calls = sum(not e.free for e in first.trace)
     if seed % 2 and calls and any(s.k == 'try' for s in everything(lift.start)):  # one of the calls fails
         data = Data(world, seed)
+        data.raw = raw
         data.guess, data.special = guess, special(lift) if seed % 3 else ()
         first, result, error, values, private = original(world, data, lift, seed * 7919 % calls)
     run = Run(data, first.trace)

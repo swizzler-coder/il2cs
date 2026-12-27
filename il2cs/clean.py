@@ -140,11 +140,19 @@ def bounds_test(c, positive=True):
     return c[1] in (('<', '>') if positive else ('<=', '>=')) or c[1] == ('!=' if positive else '==') and zero(c[3])
 
 
+def opposite(c):
+    if c[0] == 'un' and c[1] == '!': return c[2]
+    if c[0] == 'bin' and c[1] in ('==', '!='): return ('bin', '!=' if c[1] == '==' else '==', c[2], c[3])
+    return ('un', '!', c)
+
+
 def steps(c, positive):
     """A condition that guards a failure, as ('do', expression) and ('test', condition) steps in evaluation order."""
     if c[0] == 'comma': return [('do', x) for x in c[1][:-1]] + steps(c[1][-1], positive)
     if c[0] == 'bin' and c[1] == ('&&' if positive else '||'): return steps(c[2], positive) + steps(c[3], positive)
-    if c[0] == 'un' and c[1] == '!': return steps(c[2], not positive) if c[2][0] != 'bin' or c[2][1] not in ('&&', '||') else [('test', c)]
+    if c[0] == 'un' and c[1] == '!' and (c[2][0] != 'bin' or c[2][1] not in ('&&', '||')):
+        *before, (what, last) = steps(c[2], not positive)
+        return [*before, (what, opposite(last) if what == 'test' else last)]  # the test itself keeps its meaning
     return [('test', c)]
 
 
@@ -416,7 +424,8 @@ class Cleaner:
         body = leaving(body)
         return find(inner(body))
 
-    def run(self, body):
+    def run(self, body, plain=False):
+        """The body without what the compiler added. 'plain' leaves all checks and jumps as they are, for comparing against."""
         def resolved(e):
             """The function that loads a global returns what it loaded."""
             return e[2][0][2] if isinstance(e, tuple) and e and (called(e) or '').startswith('il2cpp_init_metadata') and e[2] and e[2][0][:2] == ('un', '&') else e
@@ -435,12 +444,14 @@ class Cleaner:
         body = self.simplify(body)
         for _ in range(3):
             before = body
-            body = self.drop_labels(self.resolve_jumps(body))
-            body = self.drop_labels(self.simplify(self.settle(body, None)))
+            if plain: body = self.simplify(body)
+            else:
+                body = self.drop_labels(self.resolve_jumps(body))
+                body = self.drop_labels(self.simplify(self.settle(body, None)))
             alone = {x: rows[0] for x, rows in self.lookups.items() if all(r == rows[0] for r in rows)}
             if alone: body = rewrite(body, lambda t: self.invoke(t, alone))
             if body == before: break
-        body = self.halves(self.settled(self.circles(body)), True)
+        body = self.halves(self.settled(self.circles(body) if not plain else body), True)
         if any(x[0] == 'assign' and x[2][0] == 'id' and self.fixed(x[3]) for x in walk(body)): body = self.carried(body)
         return body
 
@@ -705,6 +716,7 @@ class Cleaner:
 
     # ---- null and bounds checks -----------------------------------------------------------------
     def droppable(self, c, kind, positive=True):
+        if c[0] == 'un' and c[1] == '!': return self.droppable(c[2], kind, not positive)
         return null_test(c, positive) if kind == 'null' else bounds_test(c, positive)
 
     def settle(self, statements, tail):

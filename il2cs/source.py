@@ -9,10 +9,10 @@ import traceback
 from concurrent.futures import ProcessPoolExecutor
 from .clean import Cleaner, called, dropped, rewrite, strip_cast, walk
 from .cparse import ParseError, Parser
-from .flow import everything
+from .flow import Normal, everything
 from .inlined import Constructor, Constructors
 from .lift import Lift
-from .lower import Unsupported
+from .lower import Lower, Unsupported
 from .names import Names
 from .program import Program
 from .tidy import Tidy
@@ -313,6 +313,22 @@ def whole_results(f, body):
     return f, body
 
 
+class Plain:
+    """The original with all its checks and jumps, only read, not rewritten."""
+    def __init__(self, low, start): self.low, self.start = low, start
+
+
+def plain(world, names, item, text):
+    try:
+        f = Parser(text, world.names).function()
+        body = Cleaner((lambda kind, n: world.generic_name(item, kind, n)) if item[1] or item[2] else None, world.runtime).run(f[4], True)
+        f, body = whole_results(f, body)
+        f = f[:3] + (list(f[3]) + sorted({('Object*', x[3][1], None) for x in walk(body) if x[0] == 'try'}), body)
+        low = Lower(world, expand(world, f), names)
+        return Plain(low, Normal().body(low.statements(low.body)))
+    except (Unsupported, ParseError, RecursionError, KeyError, IndexError, StopIteration, AttributeError): return None
+
+
 def lifted_from(world, names, item, text):
     if world.natives and '(code *)' in text: text = direct(world, text)
     f = Parser(text, world.names).function()
@@ -322,6 +338,7 @@ def lifted_from(world, names, item, text):
     f = f[:3] + (list(f[3]) + sorted({('Object*', x[3][1], None) for x in walk(body) if x[0] == 'try'}), body)
     names.stand_in(item)
     l = Lift(world, names, item, expand(world, f))
+    if getattr(world, 'checking', False): l.plain = plain(world, names, item, text)
     Tidy(l)
     if gone and not getattr(l, 'lost', None): l.lost = gone
     return l
