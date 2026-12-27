@@ -659,10 +659,10 @@ class Writer:
         level = LEVEL[op]
         if op in ('&&', '||'): return '%s %s %s' % (self.give(a, BOOL, level), op, self.give(b, BOOL, level + 1)), level
         blank = lambda x: x.k == 'null' or x.k == 'num' and not x.v
-        x = bare(a)
-        if x.k == 'cast' and x.a[0].k == 'math' and x.a[0].v == 'ABS' and b.k == 'num' and self.l.typ(x.a[0]) in (FLOAT, DOUBLE):  # tests of the exponent bits
+        for x, y, sign in ((a, b, op), (b, a, {'<': '>', '>': '<', '<=': '>=', '>=': '<='}.get(op, op))):  # tests of the exponent bits
+            if x.k != 'cast' or x.a[0].k != 'math' or x.a[0].v != 'ABS' or y.k != 'num' or self.l.typ(x.a[0]) not in (FLOAT, DOUBLE): continue
             t, inf = self.l.typ(x.a[0]), 0x7F800000 if self.l.typ(x.a[0]) == FLOAT else 0x7FF0000000000000
-            test = {('<', inf + 1): '!%s.IsNaN', ('<=', inf): '!%s.IsNaN', ('>', inf): '%s.IsNaN', ('>=', inf + 1): '%s.IsNaN', ('<', inf): '%s.IsFinite', ('==', inf): '%s.IsInfinity', ('!=', inf): '!%s.IsInfinity'}.get((op, b.v))
+            test = {('<', inf + 1): '!%s.IsNaN', ('<=', inf): '!%s.IsNaN', ('>', inf): '%s.IsNaN', ('>=', inf + 1): '%s.IsNaN', ('<', inf): '%s.IsFinite', ('==', inf): '%s.IsInfinity', ('!=', inf): '!%s.IsInfinity'}.get((sign, y.v))
             if test: return (test + '(%s)') % (self.names.type(t), self.give(x.a[0].a[0], t)), 90
         if op in ('==', '!='):
             for p, q, t in ((a, b, ta), (b, a, tb)):
