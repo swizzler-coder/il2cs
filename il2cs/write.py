@@ -39,6 +39,7 @@ class Writer:
     def __init__(self, lift):
         self.l, self.w, self.names = lift, lift.w, lift.names
         self.reach, self.inits, self.secret = set(), [], {}
+        self.never = []  # casts that cannot work
         self.inside, t = [], lift.sig.owner[1] if lift.sig.owner[0] == 'def' else None
         while t is not None: self.inside.append(t); t = self.w.p.outer(t)
         self.outline = Outline(lift.w.p)
@@ -465,6 +466,7 @@ class Writer:
             if rows and not rows[0][0] and [a for a, _ in inner.v[1]] == [rows[0][1]]: return self.convert(inner.a[0], want)  # only the beginning of a whole struct was mentioned
         if w.is_reference(have) and w.is_reference(want):
             if w.derives(have, want): return self.value(n)
+            if not w.possible(have, want) and self.names.type(want) not in map(self.names.type, (*w.ancestry(have), *w.interfaces(have))): self.never.append((have, want))
             text = self.wrap(self.value(n), 90)
             if w.derives(want, have) or self.interface(have) or self.interface(want): return '(%s)%s' % (self.names.type(want), text), 90
             return '(%s)(object)%s' % (self.names.type(want), text), 90
@@ -869,6 +871,12 @@ class Writer:
         else:
             text = root if isinstance(root, str) else self.name(root)
         for i, s in enumerate(steps):
+            if s[0] == 'f' and '^' in s[1]:  # behind a field of the same name
+                name, holder = s[1].split('^')
+                up = next(a for a in self.w.ancestry(s[2]) if a[0] == 'def' and a[1] == int(holder))
+                parent = self.w.parent(self.l.sig.owner)
+                near = text == 'this' and (OPEN or not self.hidden(up, name, writing and i == len(steps) - 1)) and parent and parent[0] == 'def' and next((n for _, n, _, f in self.w.layout(parent) if f is not None and self.w.holder(parent, f) == int(holder) and n == name), None)
+                text, s = 'base' if near else '((%s)%s)' % (self.names.type(up), text), ('f', name, up)
             if s[0] == 'f' and self.hidden(s[2], s[1], writing and i == len(steps) - 1) and not OPEN:
                 if writing and i == len(steps) - 1: raise Failure('private field %s of a library' % s[1])
                 kind, static = self.kind(s[2], s[1])

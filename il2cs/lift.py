@@ -1221,13 +1221,42 @@ class Lift:
     def target(self, n):
         """(signature, arguments) of a call. Identical functions share one address, so the types decide."""
         k = id(n)
-        if k not in self.chosen: self.nodes.append(n); self.chosen[k] = self._target(n)
+        if k not in self.chosen:
+            self.nodes.append(n); r = self._target(n)
+            self.chosen[k] = r
+            if r: self.chosen[k] = (self.instance(*r, n), r[1])
         r = self.chosen[k]
         if r is None: raise Failure('no method fits ' + n.v.name.replace('__', '.'))
         return r
 
+    def instance(self, s, args, n):
+        """Code for all classes calls the version for 'object'. The arguments say which type it is really about."""
+        w = self.w
+        def vague(t): return t == OBJECT or t[0] in ('array', 'ptr') and vague(t[1]) or t[0] == 'def' and any(map(vague, t[2]))
+        def fits(t, x): return w.is_reference(x) if t == OBJECT else x[:2] == t[:2] and not w.same(x, t)
+        if not any(map(vague, s.own)) and not (s.static and any(map(vague, s.cls))): return s
+        x = w.m.methods[s.index]
+        mine = w.variables(w.m.types[x.declaring].container), w.variables(x.container)
+        found, given = {}, args if s.static else args[1:]
+        def match(want, have):
+            if want[0] == 'var': found.setdefault(want, have)
+            elif want[0] in ('array', 'ptr') and have[0] == want[0]: match(want[1], have[1])
+            elif want[0] == 'def' and want[2]:
+                for t in ([have] if have[0] == 'def' and have[1] == want[1] else [t for t in (*w.ancestry(have), *w.interfaces(have)) if t[0] == 'def' and t[1] == want[1]])[:1]:
+                    for p, q in zip(want[2], t[2]): match(p, q)
+        open_ = self.names.signature(s.index, *mine)
+        for a, now, p in zip(given, s.params, open_.params):
+            t = self.typ(a)
+            if t and now[0] != p[0] and p[0][0] != 'var' and not w.possible(t, now[0]): match(p[0], t)
+        if not found and s.returns != open_.returns and open_.returns[0] != 'var' and id(n) in self.goal:  # or the place its result goes to
+            for t in self.expects(self.goal[id(n)])[:1]:
+                if t[0] == 'def' and not w.same(t, s.returns): match(open_.returns, t)
+        cls, own = (tuple(found[v] if vague(t) and v in found and fits(t, found[v]) else t for v, t in zip(vs, ts)) for vs, ts in zip(mine, (s.cls, s.own)))
+        if s.static and s.owner[0] == self.sig.owner[0] == 'def' and s.owner[1] == self.sig.owner[1] and len(cls) == len(self.sig.cls): cls = tuple(o if t == OBJECT and o[0] == 'var' else t for t, o in zip(cls, self.sig.cls))  # a class rarely calls itself for other types
+        return self.names.signature(s.index, cls if s.static else s.cls, own)
+
     def _target(self, n):
-        items, names = n.v.items, self.names
+        items, names, w = n.v.items, self.names, self.w
         if id(n) in self.fresh:  # empty constructors share their code with every other empty method
             t = self.fresh[id(n)]
             rows = [i for i in n.v.candidates(self.receivers(n.a[0])) if self.w.m.string(self.w.m.methods[i[0]].name) == '.ctor' and not self.w.m.methods[i[0]].flags & 0x10]
@@ -1253,7 +1282,7 @@ class Lift:
             if need > len(n.a): continue
             if s.cls and not s.static: s = self.bound(s, self.typ(n.a[0]), own)
             if len(items) == 1: return s, n.a[:need]
-            r = self.fits(s, n.a, need) - (20 if s.returns == ('prim', 1) and id(n) not in self.alone else 0)
+            r = self.fits(s, n.a, need) - (30 if not s.static and w.is_reference(s.owner) and not w.possible(self.typ(n.a[0]), s.owner) else 0) - (20 if s.returns == ('prim', 1) and id(n) not in self.alone else 0)
             if s.owner[0] == 'def' and (not self.w.sees(self.sig.owner[1], s.owner[1]) or self.w.p.full_name(s.owner[1]) == 'System.Runtime.CompilerServices.Unsafe'): r -= 40
             if not s.static: r += 3 * (s.name == self.sig.name) - 6 * ('.' in s.name[1:]) if s.owner[0] == 'def' or s.owner[0] == 'prim' else 0
             if s.owner[0] == 'def' and s.name.startswith('op_') and any(x[2] == s.owner for x in self.w.layout(self.sig.owner)): r += 1  # of two that fit, the one this class works with

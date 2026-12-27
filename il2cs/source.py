@@ -366,11 +366,13 @@ def check(rows):
             try:
                 l = lifted(w, STATE['names'], item, r['c'])
                 shown = verify.snapshot(l.body)
-                Writer(l).body('')
+                text = Writer(l)
+                text.body('')
                 l.body = shown
             except (Unsupported, ParseError, RecursionError): continue
-            except Exception: continue
+            except Exception as e: out.append((item[0], r['name'], [('unknown: not written, %s: %s' % (type(e).__name__, str(e)[:80]), 1, 0)])); continue
             seen, first = collections.Counter(), {}
+            if text.never and not written(w, STATE['names'], item, r['c']): seen['differs: casts %s to %s, which never works' % tuple(map(STATE['names'].type, text.never[0]))] = 1; first[next(iter(seen))] = 0; seeds = 0
             for seed in range(seeds):
                 try: x = ilrun.compare(STATE['library'], l, item, seed) if STATE.get('compiled') else verify.compare(w, l, seed)
                 except verify.Differs as e: x = 'differs: ' + str(e)

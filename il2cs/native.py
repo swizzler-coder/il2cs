@@ -23,6 +23,17 @@ PRIM = {1: 'void', 2: 'bool', 3: 'wchar16', 4: 'sbyte', 5: 'byte', 6: 'short', 7
 STATIC_FIELDS = 0xB8
 
 
+def once(names):
+    """C names for the fields of a type. A field may have the same name as one of a base class: it gets a number."""
+    seen, out = set(), []
+    for n in names:
+        base = n = re.sub(r'\W', '_', n)
+        k = 2
+        while n in seen: n, k = '%s__%d' % (base, k), k + 1
+        seen.add(n); out.append(n)
+    return out
+
+
 class Native:
     def __init__(self, program):
         self.open = {}
@@ -921,9 +932,9 @@ class Native:
                 invoke = None
                 if any(x[1] == 'invoke_impl' for x in rows):
                     invoke = next((self.shape(i, r[2]) for i in range(t.methodStart, t.methodStart + t.methodCount) if m.string(m.methods[i].name) == 'Invoke'), None) if t.methodCount else None
-                f.write('S\t%s\t%d\t%d\t%s\n' % (name, size, t.bits & 1, '\t'.join('%d %s %s' % (o, 'fn:' + invoke if n == 'invoke_impl' and invoke else self.ctype(b), re.sub(r'\W', '_', n)) for o, n, b, _ in rows)))
+                f.write('S\t%s\t%d\t%d\t%s\n' % (name, size, t.bits & 1, '\t'.join('%d %s %s' % (o, 'fn:' + invoke if n == 'invoke_impl' and invoke else self.ctype(b), n) for (o, _, b, _), n in zip(rows, once(x[1] for x in rows)))))
                 size, rows = self.statics(r)
-                f.write('T\t%s\t%d\t%s\n' % (name, size, '\t'.join('%d %s %s' % (o, self.ctype(b), re.sub(r'\W', '_', n)) for o, n, b in rows)))
+                f.write('T\t%s\t%d\t%s\n' % (name, size, '\t'.join('%d %s %s' % (o, self.ctype(b), n) for (o, _, b), n in zip(rows, once(x[1] for x in rows)))))
                 f.write('V\t%s\t%d\t%s\n' % (name, vt, '\t'.join('_%d_%s' % (s, re.sub(r'\W', '_', m.string(m.methods[i].name)) + '|' + self.shape(i, r[2] if m.methods[i].declaring == r[1] else ()) if i >= 0 else 'unknown') for s, i in enumerate(self.vtable(r)))))
         with open(os.path.join(folder, 'tails.tsv'), 'w', newline='\n') as f:  # jumps that are really calls at the end of a function
             starts = set(taken.values()) | set(named) | {t for t in called if t not in functions and p.bin.at(t)}

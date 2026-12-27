@@ -195,10 +195,17 @@ class World:
         return self._size[t]
 
     def layout(self, t):
-        """[(offset, field name, type, field index)]"""
+        """[(offset, field name, type, field index)]. A field that a class further down hides behind one of the same name is called name^class."""
         if t not in self._layout:
-            self._layout[t] = [(o, n, self.plain(b), f) for o, n, b, f in self.native.layout(t)[2]] if t[0] == 'def' and not self.is_enum(t) and not self.primitive(t) else []
+            rows = [(o, n, self.plain(b), f) for o, n, b, f in self.native.layout(t)[2]] if t[0] == 'def' and not self.is_enum(t) and not self.primitive(t) else []
+            last = {n: k for k, (_, n, _, _) in enumerate(rows)}
+            if len(last) < len(rows): rows = [(o, n if last[n] == k else '%s^%d' % (n, self.holder(t, f)), b, f) for k, (o, n, b, f) in enumerate(rows)]
+            self._layout[t] = rows
         return self._layout[t]
+
+    def holder(self, t, field):
+        """The class that declares a field."""
+        return next((a[1] for a in self.ancestry(t) if a[0] == 'def' and 0 <= field - self.m.types[a[1]].fieldStart < self.m.types[a[1]].fieldCount), t[1])
 
     def statics(self, t):
         key = ('static', t)
@@ -334,6 +341,34 @@ class World:
         if not t or not base: return False
         if base[0] == 'def' and self.m.types[base[1]].flags & 0x20: return base in self.interfaces(t) or t[0] == 'array'
         return base in self.ancestry(t)
+
+    def possible(self, have, want):
+        """Can an object known as one type be of the other type as well? Otherwise a cast between them always throws."""
+        if not have or not want or have[0] in ('ptr', 'statics', 'class') or want[0] in ('ptr', 'statics', 'class'): return True
+        if self.derives(have, want) or self.derives(want, have): return self.is_reference(have) or not have[0] == 'def' or self.derives(have, want)
+        if have[0] == 'var' or want[0] == 'var' or self.nameless(have) == self.nameless(want): return True
+        if have[0] in ('array', 'marray') and want[0] == 'def' and self.p.full_name(want[1]) == 'System.Array': return True
+        if have[0] == want[0] == 'array': return self.is_reference(have[1]) and self.is_reference(want[1]) and 'var' not in (have[1][0], want[1][0]) and self.possible(have[1], want[1])
+        a, b = (bool(x[0] == 'def' and self.m.types[x[1]].flags & 0x20) for x in (have, want))
+        rows = [x for x in ([have] if a else self.interfaces(have)) if x[0] == want[0] == 'def' and x[1] == want[1]] if b else []
+        if rows: return any(all(self.nameless(p) == self.nameless(q) or self.varies(p, q, v) for v, p, q in zip(self.variables(self.m.types[x[1]].container), x[2], want[2])) for x in rows)
+        if a and b: return True
+        if b: return not (self.is_value(have) or have[0] in ('prim', 'array') or have[0] == 'def' and self.m.types[have[1]].flags & 0x100)
+        if a: return not (self.is_value(want) or want[0] == 'def' and self.m.types[want[1]].flags & 0x100)
+        return False
+
+    def varies(self, p, q, v):
+        """May an interface with one type argument stand for the same interface with the other?"""
+        mode = self.m.genericParams[v[2]].flags & 3
+        if mode == 2: p, q = q, p
+        return bool(mode) and self.is_reference(p) and self.is_reference(q) and (self.derives(p, q) or p[0] != 'var' != q[0] and self.possible(p, q))
+
+    def same(self, a, b): return self.nameless(a) == self.nameless(b)
+
+    def nameless(self, t):
+        """A nested class repeats the type parameters of the class around it: the same name means the same type."""
+        if t[0] == 'var': return t[:2]
+        return (t[0], self.nameless(t[1])) if t[0] in ('array', 'marray', 'ptr') else (t[0], t[1], tuple(map(self.nameless, t[2]))) if t[0] == 'def' else t
 
     def is_unity(self, t): return bool(t and t[0] == 'def' and any(x[0] == 'def' and x[1] == self.unity_object for x in self.ancestry(t)))
 
