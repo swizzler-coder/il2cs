@@ -7,7 +7,7 @@ from .flow import everything, lists, nodes
 from .lift import BOOL, DOUBLE, FLOAT, INT, OBJECT, STRING, UINT, Failure, bare, same, strip_numbers
 from .lower import N, Unsupported
 from .tidy import degrees, times
-from .names import CHAR, legal
+from .names import CHAR, dotted, legal
 from .outline import OPERATORS, Outline, quote, short_float
 from .tidy import LEAVE, negate
 
@@ -18,7 +18,11 @@ PUBLIC = {  # the public members of Unity and .NET that do nothing but call thes
     ('UnityEngine.Input', 'GetKeyInt'): ('call', 'GetKey'), ('UnityEngine.Input', 'GetKeyDownInt'): ('call', 'GetKeyDown'), ('UnityEngine.Input', 'GetKeyUpInt'): ('call', 'GetKeyUp'),
     ('UnityEngine.RenderTexture', 'SetActive'): ('set', 'active'), ('UnityEngine.GameObject', 'Internal_AddComponentWithType'): ('call', 'AddComponent'),
     ('UnityEngine.Quaternion', 'Internal_FromEulerRad'): ('call', 'EulerRotation'), ('UnityEngine.Quaternion', 'Internal_ToAxisAngleRad'): ('on', 'ToAxisAngle'),
-    ('System.Collections.Generic.List', 'AddWithResize'): ('call', 'Add')}
+    ('UnityEngine.RenderTexture', 'GetActive'): ('get', 'active'), ('UnityEngine.Renderer', 'Internal_GetPropertyBlock'): ('call', 'GetPropertyBlock'),
+    ('UnityEngine.Renderer', 'Internal_SetPropertyBlock'): ('call', 'SetPropertyBlock'), ('UnityEngine.MaterialPropertyBlock', 'SetTextureImpl'): ('call', 'SetTexture'),
+    ('UnityEngine.Mesh', 'SetBoneWeightsImpl'): ('set', 'boneWeights'), ('UnityEngine.AudioSettings', 'GetSampleRate'): ('get', 'outputSampleRate'),
+    ('System.Collections.Generic.List', 'AddWithResize'): ('call', 'Add'), ('System.Array', 'InternalArray__ICollection_get_Count'): ('get', 'Length'),
+    ('System.AppDomain', 'getCurDomain'): ('get', 'CurrentDomain')}
 LEVEL = {'*': 80, '/': 80, '%': 80, '+': 75, '-': 75, '<<': 70, '>>': 70, '<': 65, '>': 65, '<=': 65, '>=': 65, '==': 60, '!=': 60, '&': 55, '^': 50, '|': 45, '&&': 40, '||': 35}
 WIDER = {4: (6, 8, 10, 12, 13), 5: (6, 7, 8, 9, 10, 11, 12, 13), 6: (8, 10, 12, 13), 7: (8, 9, 10, 11, 12, 13), 8: (10, 12, 13), 9: (10, 11, 12, 13), 10: (12, 13), 11: (12, 13), 12: (13,), 3: (7, 8, 9, 10, 11, 12, 13)}
 MATHF = {'sinf': 'Sin', 'cosf': 'Cos', 'tanf': 'Tan', 'asinf': 'Asin', 'acosf': 'Acos', 'atanf': 'Atan', 'atan2f': 'Atan2', 'sqrtf': 'Sqrt', 'powf': 'Pow', 'logf': 'Log', 'log10f': 'Log10', 'expf': 'Exp', 'floorf': 'Floor', 'ceilf': 'Ceil'}
@@ -322,7 +326,7 @@ class Writer:
         if k == 'return':
             r = self.l.sig.returns
             if not s.a or r == ('prim', 1): return [pad + 'return;']
-            if self.l.sig.ref: return ['%sreturn ref %s;' % (pad, self.reference(s.a[0]))]
+            if self.l.sig.ref: return ['%sreturn ref %s;' % (pad, self.reference(s.a[0], r[1] if r[0] == 'ptr' else r))]
             return ['%sreturn %s;' % (pad, self.give(s.a[0], r))]
         if k == 'throw': return ['%sthrow %s;' % (pad, self.give(s.a[0], ('def', self.w.by_name['System.Exception`0'], ())))]
         if k == 'rethrow': return [pad + 'throw;']
@@ -444,13 +448,18 @@ class Writer:
         if want is None or have == want or have is None: return self.value(n)
         if n.k == 'cast' and self.l.typ(n.a[0]) == want and w.primitive(have) and w.primitive(want) and w.size(have) == w.size(want): return self.value(n.a[0])  # there and back again
         if want == ('ptr', ('prim', 1)) and w.primitive(have) in (8, 9, 10, 11, 24, 25): return '(void*)' + self.wrap(self.value(n), 90), 90
+        width = w.size(have) if have[0] not in ('ptr', 'statics', 'class') else 8
         if have[0] == 'ptr' and want[0] != 'ptr': have = have[1]
         if have == want or want == OBJECT and w.is_reference(have): return self.value(n)
-        if n.k in ('cell', 'load') and w.is_value(want) and want[0] == 'def':  # the struct around the field
-            root, steps, _ = self.l.place(n)
+        inner = n.a[0] if n.k == 'typed' else n
+        if inner.k in ('cell', 'load') and w.is_value(want) and want[0] == 'def':  # the struct around the field
+            root, steps, _ = self.l.place(inner)
             for i in range(len(steps) - 1, -1, -1):
-                if steps[i][0] != 'f' or w.size(steps[i][2] or OBJECT) != w.size(have): break
+                if steps[i][0] != 'f' or w.size(steps[i][2] or OBJECT) != width: break
                 if steps[i][2] == want: return self.print_place(root, steps[:i])
+            if inner.k == 'load' and w.size(want) > inner.v[2]:  # only its beginning was mentioned
+                wide = N('load', inner.a, (inner.v[0], inner.v[1], w.size(want)), inner.c)
+                if self.l.typ(wide) == want: return self.place(wide)
         if w.is_reference(have) and w.is_reference(want):
             if w.derives(have, want): return self.value(n)
             text = self.wrap(self.value(n), 90)
@@ -500,7 +509,7 @@ class Writer:
         if len(rows) != 1 or (self.w.size(rows[0][2]) if self.w.is_value(rows[0][2]) else 8) != (self.w.size(have) if self.w.is_value(have) else 8): return None
         d = m.types[want[1]]
         for i in range(d.methodStart, d.methodStart + d.methodCount) if d.methodCount else ():
-            if m.string(m.methods[i].name) == 'op_Implicit':
+            if m.string(m.methods[i].name) == 'op_Implicit' and i != self.l.sig.index:
                 s = self.names.signature(i, want[2])
                 if s.returns == want and s.params[0][0] == have: return '(%s)%s' % (self.names.type(want), self.wrap(self.value(n), 90)), 90
         return self.make(N('make', [n], want))
@@ -548,6 +557,7 @@ class Writer:
             text = self.outline.enum_text(want[1], v)
             return text, 90 if text.startswith('(') else 45 if '|' in text else 100
         if k == 3: return "'%s'" % (CHAR.get(chr(v)) or (chr(v) if 32 <= v < 127 else '\\u%04X' % v)), 100
+        if k in (24, 25) and not STRIPPED: return ('System.%s.Zero' % ('IntPtr' if k == 24 else 'UIntPtr'), 100) if not v else ('(System.%s)(%d)' % ('IntPtr' if k == 24 else 'UIntPtr', v), 90)
         return str(v) + {10: 'L' if abs(v) > 0x7FFFFFFF else '', 11: 'UL' if v > 0x7FFFFFFF else '', 9: 'u' if v > 0x7FFFFFFF else ''}.get(k, ''), 100 if v >= 0 else 90
 
     def real(self, v, single):
@@ -671,6 +681,9 @@ class Writer:
             elif tb and w.is_enum(tb) and a.k == 'num': t = tb
             else:
                 t = self.common(n, ta, tb)
+            if t is None and level in (60, 65) and ta == tb and ta and w.is_value(ta) and ta[0] == 'def' and len(w.layout(ta)) == 1 and w.primitive(w.layout(ta)[0][2]):  # structs of one number
+                sides = [self.read(self.wrap(self.value(x), 100), ta, w.layout(ta)[0]) for x in (a, b)]
+                return '%s %s %s' % (sides[0], op, sides[1]), level
             if t is None: raise Failure('comparison of unknown types')
             if t == BOOL and op == '^' and b.k == 'num': return self.value(negate(self.l, a)) if b.v else self.value(a)
             if op == '&' and t == BOOL and ta != tb and None not in (ta, tb) and a.k != 'num' and b.k != 'num':  # one bit of a number
@@ -883,11 +896,37 @@ class Writer:
         if const or not out: text = (text + (' + %d' % const if const > 0 else ' - %d' % -const)) if out else str(const)
         return text
 
-    def reference(self, n):
+    def first_part(self, n, owner):
+        have, text = self.l.place(n)[2], self.place(n)
+        if have is None or have == owner or not self.w.is_value(have) or not self.w.is_value(owner): return text
+        part = self.descend(self.wrap(text, 100), have, owner)
+        return (part, 100) if part else text
+
+    def receiver(self, x, owner):
+        text, have = self.reference(x), x.v.var.type[1]
+        return self.descend(text, have, owner) or text if have != owner and self.w.is_value(have) and self.w.is_value(owner) else text
+
+    def descend(self, text, have, want):
+        """A struct and its first field share an address: the text of the part that has the wanted type, or None."""
+        while have != want:
+            rows = self.w.layout(have) if self.w.is_value(have) else []
+            if not rows or rows[0][0]: return None
+            text, have = self.read(text, have, rows[0]), rows[0][2]
+        return text
+
+    def reference(self, n, want=None):
         """What follows 'ref' or 'out'."""
         x = bare(n)
         if x.k in ('ref', 'addr'):
-            text = self.place(x.a[0])[0]
+            text = None
+            if want and self.w.is_value(want):
+                root, steps, t = self.l.place(x.a[0])
+                i = len(steps)
+                while t is not None and t != want and i and steps[i - 1][0] == 'f':  # the address of a struct is also the one of its first field
+                    i, t = i - 1, steps[i - 1][2]
+                    if not self.w.is_value(t) or not self.w.layout(t) or self.w.layout(t)[0][1] != steps[i][1]: break
+                    if t == want: text = self.print_place(root, steps[:i])[0]
+            if text is None: text = self.place(x.a[0])[0]
             if text.endswith(')'): raise Failure('reference to a private field of a library')
             return text
         if x.k == 'cell' and x.v.var.type and x.v.var.type[0] == 'ptr': return self.name(x.v.var)
@@ -899,7 +938,7 @@ class Writer:
         out = []
         if len(args) < len(sig.params): raise Failure('missing arguments')
         for x, (t, mode, _) in zip(args, sig.params):
-            if mode: out.append('%s %s' % (mode, self.reference(x)))
+            if mode: out.append('%s %s' % (mode, self.reference(x, t[1] if t[0] == 'ptr' else None)))
             else:
                 if t[0] == 'ptr': raise Failure('pointer argument')
                 y = bare(x)
@@ -918,6 +957,7 @@ class Writer:
                 x = strip_numbers(args[0])
                 while x.k == 'make' and len(x.a) == 1: x = strip_numbers(x.a[0])
                 if x.k == 'typeref': return 'typeof(%s)' % self.names.type(x.v), 100
+            if (owner, sig.name) == ('UnityEngine.UnityString', 'Format') and not STRIPPED: return 'string.Format(%s)' % ', '.join(self.arguments(sig, given)), 100
             if sig.name in ('Internal_FromEulerRad', 'Internal_MakePositive'):
                 text = self.angles(sig, args)
                 if text: return text, 100
@@ -939,7 +979,7 @@ class Writer:
             if w.is_value(sig.owner):
                 direct = sig.owner not in self.l.around(x) if x.k in ('ref', 'addr') else False
                 if direct and sig.owner[0] == 'prim' and (self.l.typ(x.a[0]) or ('',))[0] == 'prim' and self.l.typ(x.a[0]) != sig.owner and w.size(self.l.typ(x.a[0])) == w.size(sig.owner): direct = False  # uint.ToString is another method than int.ToString
-                head = self.wrap(self.place(x.a[0]) if direct else self.convert(x.a[0], sig.owner), 100) if x.k in ('ref', 'addr') else self.reference(x) if x.k == 'cell' and x.v.var.type and x.v.var.type[0] == 'ptr' else self.give(x, sig.owner, 100)
+                head = self.wrap(self.first_part(x.a[0], sig.owner) if direct else self.convert(x.a[0], sig.owner), 100) if x.k in ('ref', 'addr') else self.receiver(x, sig.owner) if x.k == 'cell' and x.v.var.type and x.v.var.type[0] == 'ptr' else self.give(x, sig.owner, 100)
             else:
                 have = self.l.typ(r)
                 if x.k == 'null': raise Failure('call on nothing')
@@ -947,9 +987,10 @@ class Writer:
                 if head == 'this' and sig.flags & 0x40 and n.v.name.startswith(('shared', owner)) is False: pass
                 if head == 'this' and sig.flags & 0x40 and not getattr(n, 'virtual', False) and sig.owner != self.l.sig.owner and sig.owner in w.ancestry(self.l.sig.owner) and self.overridden(sig): head = 'base'
         kind = self.names.accessor(sig.index)
-        if sig.owner[0] == 'def' and w.foreign(sig.owner[1]) and m.methods[sig.index].flags & 7 == 1:  # a public member of the library that the compiler copied into its caller
+        if sig.owner[0] == 'def' and w.foreign(sig.owner[1]) and m.methods[sig.index].flags & 7 != 6:  # a public member of the library that the compiler copied into its caller
             word, name = PUBLIC.get((w.p.full_name(sig.owner[1]).split('<')[0], sig.name), (None, None))
             if STRIPPED and name in ('EulerRotation', 'ToAxisAngle'): word = None
+            if sig.name == 'UnsafeMov' and not STRIPPED: return '(%s)%s' % (self.names.type(sig.returns), self.give(self.inner(given[0]), sig.params[0][0], 90)), 90
             if word == 'get': return '%s.%s' % (head, name), 100
             if word == 'set': return '%s.%s = %s' % (head, name, self.give(self.inner(given[0]), sig.params[0][0])), 0
             if word == 'call': return '%s.%s(%s)' % (head, name, ', '.join(self.arguments(sig, given))), 100
@@ -966,7 +1007,7 @@ class Writer:
             if word == 'get': return text, 100
             last = sig.params[-1][0]
             return '%s %s %s' % (text, {'set': '=', 'add': '+=', 'remove': '-='}[word], self.give(self.inner(given[len(sig.params) - 1]), last)), 0
-        if '.' in sig.name and sig.name != '.ctor':  # an interface method that is only reachable through the interface
+        if dotted(sig.name):  # an interface method that is only reachable through the interface
             kind, name = sig.name.replace('+', '.').rsplit('.', 1)
             prefix = '((%s)%s).' % (kind, head)
         elif not sig.static:
@@ -974,7 +1015,7 @@ class Writer:
             if here and self.hijacked(sig, here):  # say which class is meant
                 up = w.parent(here) if head == 'this' and not getattr(n, 'virtual', False) else None
                 prefix = 'base.' if up and not self.hijacked(sig, up) else '((%s)%s).' % (owner, 'this' if head == 'base' else head)
-        name = legal(sig.name.rsplit('.', 1)[-1]) if '.' in sig.name else legal(sig.name)
+        name = legal(sig.name.rsplit('.', 1)[-1]) if dotted(sig.name) else legal(sig.name)
         own = '<%s>' % ', '.join(map(self.names.type, sig.own)) if sig.own else ''
         return '%s%s%s(%s)' % (prefix, name, own, ', '.join(self.arguments(sig, given))), 100
 

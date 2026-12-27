@@ -31,6 +31,8 @@ def start(binary, metadata, native, bodies, assemblies=(), compiled=()):
     w.corrections = os.path.join(os.path.dirname(os.path.abspath(bodies)), 'patches')
     w.patches = corrections(w.corrections)
     names = Names(w)
+    w.imports = imports(w, bodies)
+    w.natives = natives(w, names, w.imports)
     where = constructors(w, bodies)
 
     def make(index):
@@ -162,6 +164,77 @@ def expand(world, f):
     return name, returns, params, local, sweep(split_tails(body, world))
 
 
+FIRST_CALL = re.compile(r'\n +if\((\w+) == \w+\) \{([^{}]*?)\1 = \(code \*\) ?\w+\(& ?\w+\);\s*\}')
+
+
+def import_table(p, text):
+    """(library, entry point, calling convention, character set) from the block that compiled code runs before the first call into a native library. It fills in
+    a small table: library and entry point (address and length each), convention, character set, size of the arguments."""
+    def number(s):
+        x = re.fullmatch(r'(?:& ?\w*?_([0-9a-f]{8,})|(?:0x([0-9a-f]+))|(\d+))', s.strip())
+        return None if not x else int(x[1] or x[2], 16) if x[1] or x[2] else int(x[3])
+
+    def string(address, size, wide):
+        at = p.bin.at(address)
+        if at is None or not 0 < size < 300: return None
+        raw = p.bin.data[at:at + size * (2 if wide else 1)]
+        try: s = raw.decode('utf-16-le' if wide else 'ascii')
+        except UnicodeDecodeError: return None
+        return s if s.isprintable() else None
+    rows = sorted(((int(at, 16), number(value)) for at, value in re.findall(r'\w+_([0-9a-f]+) = ([^;]+);', text)), reverse=True)
+    values = [v for _, v in rows]
+    if len(values) < 6 or None in values[:6]: return None
+    library, entry = string(values[0], values[1], True) or string(values[0], values[1], False), string(values[2], values[3], False)
+    return (library, entry, values[4], values[5]) if library and entry else None
+
+
+def imports(world, bodies):
+    """{method: (library, entry point, calling convention, character set)} of the functions that live in native libraries."""
+    p, out = world.p, {}
+    known = {p.method_address(i): i for i, x in enumerate(world.m.methods) if x.flags & 0x2000 and p.method_address(i)}
+    with open(bodies, 'rb') as f:
+        for line in f:
+            if b'(code *)' not in line: continue
+            r = json.loads(line)
+            index = known.get(int(r['address'], 16))
+            head = FIRST_CALL.search(r['c']) if index is not None and r['c'] else None
+            row = import_table(p, head[2]) if head else None
+            if row: out[index] = row
+    return out
+
+
+def natives(world, names, found):
+    """{(library, entry point): C name of the method} of the imported functions whose arguments pass through as they are."""
+    def same(t):
+        if t[0] == 'ptr': return same(t[1]) if t[1][0] == 'def' and world.is_value(t[1]) else True
+        kind = world.primitive(t)
+        if kind: return kind not in (2, 3, 14, 28)  # bool, char, string, object
+        return world.is_value(t) and all(same(x[2]) for x in world.layout(t))
+    at = {int(c[0], 16): cname(c[2]) for c in world.rows(world.folder, 'functions.tsv')}
+    out = {}
+    for index, row in found.items():
+        s, name = names.signature(index), at.get(world.p.method_address(index))
+        if name and (s.returns == ('prim', 1) or same(s.returns)) and all(same(x[0]) for x in s.params): out[row[:2]] = name
+    return out
+
+
+def direct(world, text):
+    """Calls into native libraries that the C++ compiler put into the calling method, as calls of the imported method."""
+    for m in list(FIRST_CALL.finditer(text)):
+        row = import_table(world.p, m[2])
+        name = world.natives.get(row[:2]) if row else None
+        if not name or re.search(r'\b%s\s*\(' % name, text[:300]): continue
+        text, at = text.replace(m[0], ''), 0
+        call = re.compile(r'\(\* ?%s\)\(' % m[1])
+        while c := call.search(text, at):
+            depth, i = 1, c.end()
+            while depth: depth += {'(': 1, ')': -1}.get(text[i], 0); i += 1
+            inner = text[c.end():i - 1]
+            text = text[:c.start()] + name + '(' + inner + (',' if inner.strip() else '') + '(MethodInfo *) 0x0)' + text[i:]
+            at = c.start() + len(name)
+    return text
+
+
 def finals(world, bodies):
     """{name: (number of finally blocks, C text that shows them)}"""
     path, count, out = re.sub(r'\.jsonl$', '', bodies) + '.finally.jsonl', collections.Counter(), {}
@@ -185,7 +258,7 @@ def corrections(folder):
 
 
 def corrected(text, rows, final=False, names={}):
-    if names and 'sub_' in text: text = re.sub(r'\bsub_[0-9A-F]+\b', lambda m: names.get(m[0], m[0]), text)
+    if names and ('sub_' in text or 'runtime_' in text): text = re.sub(r'\b(?:sub|runtime)_[0-9A-F]+\b', lambda m: names.get(m[0], m[0]), text)
     for kind, old, new in rows:
         if (kind == 'finally') != final and kind != 'both': continue
         n = text.count(old)
@@ -224,6 +297,7 @@ def lifted(world, names, item, text):
 
 
 def lifted_from(world, names, item, text):
+    if world.natives and '(code *)' in text: text = direct(world, text)
     f = Parser(text, world.names).function()
     body = Cleaner((lambda kind, n: world.generic_name(item, kind, n)) if item[1] or item[2] else None, world.runtime).run(f[4])
     f = f[:3] + (list(f[3]) + sorted({('Object*', x[3][1], None) for x in walk(body) if x[0] == 'try'}), body)
@@ -339,7 +413,7 @@ def wanted(world, bodies, assemblies):
             r = json.loads(line)
             if not r['c']: continue
             for item in items(world, r):
-                if world.p.type_image[m.methods[item[0]].declaring] in chosen and m.methods[item[0]].iflags & 3 != 3: rows.append((here, len(line), item, r['name']))
+                if world.p.type_image[m.methods[item[0]].declaring] in chosen and m.methods[item[0]].iflags & 3 != 3 and item[0] not in world.imports: rows.append((here, len(line), item, r['name']))
     best = {}
     for r in rows: best.setdefault(r[2][0], []).append(r)
     return [min(x, key=lambda r: world.native.sharing(r[2])) for x in best.values()]
@@ -443,6 +517,7 @@ def write(world, done, assemblies, output):
         r = done.get(index)
         if r is None or isinstance(r, str):
             x = m.methods[index]
+            if r is None and m.string(x.name) == '.ctor' and not x.paramCount and p.outer is not None and not p.method_address(index): return '%s { }\n' % chain(x.declaring)  # an empty function that many methods share
             return '%s { throw null; } // unfinished%s\n' % (chain(x.declaring) if m.string(x.name) == '.ctor' else '', ': ' + r if r else '')
         first, lines = r[0], r[1][moved.get(index, 0):]
         return '%s\n%s{\n%s%s}\n' % (first, pad, ''.join(pad + x + '\n' for x in lines), pad)
@@ -463,6 +538,8 @@ def write(world, done, assemblies, output):
         return r is not None and not isinstance(r, str) and not r[0] and len(r[1]) == moved.get(index, 0)
     needed = set().union(*(r[3] for r in done.values() if not isinstance(r, str)))
     out, files = Outline(p, body, texts, silent, needed if done else None, chain if done else None), 0
+    out.imports = getattr(world, 'imports', {})
+    out.loose = {i for i in range(len(m.types)) if done and p.type_image[i] in getattr(world, 'scrambled', ())}
     for image in m.images:
         name = m.string(image.name)[:-4]
         if name not in assemblies: continue

@@ -143,7 +143,7 @@ class Program:
     def generic_names(self, container):
         if container < 0: return []
         c = self.meta.genericContainers[container]
-        return [self.meta.string(self.meta.genericParams[i].name) for i in range(c.start, c.start + c.count)]
+        return [re.sub(r'\W', '_', self.meta.string(self.meta.genericParams[i].name)) for i in range(c.start, c.start + c.count)]
 
     def simple_name(self, index):
         return re.sub(r'\W', '_', self.meta.string(self.meta.types[index].name).split('`')[0])  # compilers use names C# cannot spell
@@ -179,7 +179,7 @@ class Program:
             args = [self.name(a._replace(byref=False)) for a in self.inst_args(inst)]
             s = self.full_name(self.generic_definition(definition), args)
             if s.startswith('System.Nullable<'): s = args[0] + '?'
-        elif t.kind in (VAR, MVAR): s = self.meta.string(self.meta.genericParams[t.data].name)
+        elif t.kind in (VAR, MVAR): s = re.sub(r'\W', '_', self.meta.string(self.meta.genericParams[t.data].name))
         elif t.kind == FNPTR: s = 'System.IntPtr'
         else: s = 'UNKNOWN_%d' % t.kind
         self._names[key] = s

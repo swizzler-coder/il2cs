@@ -1,7 +1,10 @@
 """C# spelling of types and members, and the signatures of methods."""
 import re
 from .program import IL2CPP, KEYWORDS, RESERVED
+from .unscramble import ACCESSOR
 
+SHARED = {'System.SByteEnum': 'sbyte', 'System.ByteEnum': 'byte', 'System.Int16Enum': 'short', 'System.UInt16Enum': 'ushort', 'System.Int32Enum': 'int',
+          'System.UInt32Enum': 'uint', 'System.Int64Enum': 'long', 'System.UInt64Enum': 'ulong'}  # stand for all enums of one size in shared code
 CHAR = {'\n': '\\n', '\r': '\\r', '\t': '\\t', '\0': '\\0', "'": "\\'", '\\': '\\\\'}
 
 
@@ -12,7 +15,20 @@ def legal(name):
     return '@' + name if name in RESERVED else name
 
 
+def dotted(name):
+    """Is it the name of an interface with one of its members?"""
+    return '.' in name and not name.startswith(('<', '.'))
+
+
 def parameter(name, position): return legal(name) if name else 'p%d' % position
+
+
+def orphan(meta, index):
+    """The accessor of a property that is not in the list of properties: (…, 'get' or 'set', name)."""
+    x = meta.methods[index]
+    if not x.flags & 0x40: return None
+    a = ACCESSOR.fullmatch(meta.string(x.name))
+    return a and (index, a[1], a[2]) if a and x.paramCount == (a[1] == 'set') + (a[2] == 'Item') else None
 
 
 class Signature:
@@ -26,7 +42,7 @@ class Names:
         self.w, self.p, self.m = world, world.p, world.m
         self._text, self._sig, self._property, self._getter = {}, {}, {}, {}
         self._usual, self.alias = self._text, {}
-        self.game = set()
+        self.game, self.scope = set(), []
 
     def stand_in(self, item):
         """Code made for enums of one size stands for the type parameter itself."""
@@ -36,7 +52,15 @@ class Names:
         for given, vs in ((cls, self.w.variables(self.m.types[x.declaring].container)), (own, self.w.variables(x.container))):
             for a, v in zip(given, vs):
                 if a[0] == 'def' and self.m.string(self.m.types[a[1]].name).endswith('Enum') and self.m.string(self.m.types[a[1]].ns) == 'System': self.alias[a] = v[1]
-        self._text = {} if self.alias else self._usual
+                elif a != v and a[0] == 'def' and self.w.is_value(a) and not self.w.foreign(a[1]): self.alias[a] = v[1]  # the only code there is was made for this struct
+        self.scope = [v for vs in (cls, own) for v in vs if v[0] == 'var' and self.w.constraints(v)]
+        self._text = {} if self.alias or self.scope else self._usual
+
+    def asks(self, v):
+        """What a type parameter demands, without its name."""
+        key = ('asks', v)
+        if key not in self._getter: self._getter[key] = {str(c).replace(str(v), '#') for c in self.w.constraints(v)}
+        return self._getter[key]
 
     def type(self, t):
         if t not in self._text: self._text[t] = self._type(t)
@@ -55,7 +79,13 @@ class Names:
         if k == 'ptr': return self.type(t[1]) + '*'
         if k in ('class', 'statics'): return '%s of %s' % (k, self.type(t[1]))
         args = [self.type(a) for a in t[2]]
+        if self.scope and ('prim', 28) in t[2]:  # shared code calls them all object; where that is not allowed, only one of the type parameters may be meant
+            for k, v in enumerate(self.w.variables(self.m.types[t[1]].container)):
+                if k < len(args) and t[2][k] == ('prim', 28) and self.asks(v):
+                    fits = [x for x in self.scope if self.asks(v) <= self.asks(x)]
+                    if len(fits) == 1: args[k] = fits[0][1]
         s = self.p.full_name(t[1], args)
+        s = SHARED.get(s, s)
         if s.startswith('System.Nullable<') and args: return args[0] + '?'
         return KEYWORDS.get(s, s)
 
@@ -74,10 +104,16 @@ class Names:
             s.params = []
             for i in range(x.paramStart, x.paramStart + x.paramCount):
                 t = self.p.type(self.m.parameters[i].type)
-                mode = ('out' if t.attrs & 3 == 2 else 'ref') if t.byref else ''
+                mode = ('out' if t.attrs & 3 == 2 else 'in' if self.reads_only(x, i) else 'ref') if t.byref else ''
                 b = w.native.bind(t, cls, own)
                 s.params.append((('ptr', w.plain(b[1])) if mode else w.plain(b), mode, parameter(self.m.string(self.m.parameters[i].name), i - x.paramStart)))
         return s
+
+    def reads_only(self, method, i):
+        """Is this parameter written 'in'?"""
+        image = self.p.type_image[method.declaring]
+        if image in getattr(self.w, 'scrambled', ()): return False  # there it is written 'ref', see Outline.loose
+        return any(self.p.full_name(self.m.methods[c].declaring) == 'System.Runtime.CompilerServices.IsReadOnlyAttribute' for c, _, _ in self.p.attributes(image, self.m.parameters[i].token))
 
     def accessor(self, index):
         """('get' or 'set', property name) of a property method, ('add' or 'remove', event name) of an event method."""
@@ -90,6 +126,8 @@ class Names:
             for x in self.m.events[t.eventStart:t.eventStart + t.eventCount] if t.eventCount else ():
                 if x.add >= 0: rows[t.methodStart + x.add] = ('add', self.m.string(x.name))
                 if x.remove >= 0: rows[t.methodStart + x.remove] = ('remove', self.m.string(x.name))
+            for i in range(t.methodStart, t.methodStart + t.methodCount) if t.methodCount else ():  # scrambled code has lost its properties
+                if i not in rows: rows.update({i: (a[1], a[2]) for a in (orphan(self.m, i),) if a})
             self._property[owner] = rows
         return self._property[owner].get(index)
 

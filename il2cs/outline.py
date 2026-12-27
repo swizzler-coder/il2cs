@@ -1,8 +1,9 @@
 """Writes C# declarations (no bodies) for every type, with offsets and addresses as comments."""
 import math
+import os
 import re
 from .blob import EnumValue, TypeRef
-from .names import legal, parameter
+from .names import SHARED, dotted, legal, orphan, parameter
 from .program import CLASS, RESERVED, VALUETYPE
 
 ACCESS = {1: 'private', 2: 'private protected', 3: 'internal', 4: 'protected', 5: 'protected internal', 6: 'public'}
@@ -36,9 +37,37 @@ def explicit(name):
     return name.replace('+', '.')
 
 
+def split_arguments(name):
+    """['int', 'List<a, b>'] of 'X<int, List<a, b>>'."""
+    out, depth = [''], 0
+    for c in name.partition('<')[2][:-1]:
+        depth += (c in '<(') - (c in '>)')
+        if c == ',' and not depth: out.append('')
+        else: out[-1] += c
+    return [x.strip() for x in out if x.strip()]
+
+
 def generated(name):
     """Names only a compiler can produce: closures, state machines, Burst wrappers."""
     return name.startswith('<') or '$' in name
+
+
+REMOVED = {  # members of interfaces that builds drop when nothing calls them; a class has to have them all the same
+    'System.Collections.Generic.ISet': [('void', 'ExceptWith(System.Collections.Generic.IEnumerable<{0}> other)'), ('void', 'IntersectWith(System.Collections.Generic.IEnumerable<{0}> other)'),
+        ('bool', 'IsProperSubsetOf(System.Collections.Generic.IEnumerable<{0}> other)'), ('bool', 'IsProperSupersetOf(System.Collections.Generic.IEnumerable<{0}> other)'),
+        ('bool', 'IsSubsetOf(System.Collections.Generic.IEnumerable<{0}> other)'), ('bool', 'IsSupersetOf(System.Collections.Generic.IEnumerable<{0}> other)'),
+        ('bool', 'Overlaps(System.Collections.Generic.IEnumerable<{0}> other)'), ('bool', 'SetEquals(System.Collections.Generic.IEnumerable<{0}> other)'),
+        ('void', 'SymmetricExceptWith(System.Collections.Generic.IEnumerable<{0}> other)'), ('void', 'UnionWith(System.Collections.Generic.IEnumerable<{0}> other)')],
+    'System.Collections.ICollection': [('int', 'Count'), ('bool', 'IsSynchronized'), ('object', 'SyncRoot'), ('void', 'CopyTo(System.Array array, int index)')],
+    'System.Collections.IDictionary': [('bool', 'IsFixedSize'), ('bool', 'IsReadOnly'), ('System.Collections.ICollection', 'Keys'), ('System.Collections.ICollection', 'Values'), ('bool', 'Contains(object key)'),
+        ('void', 'Add(object key, object value)'), ('void', 'Remove(object key)'), ('void', 'Clear()'), ('System.Collections.IDictionaryEnumerator', 'GetEnumerator()')],
+    'System.Collections.IList': [('bool', 'IsFixedSize'), ('bool', 'IsReadOnly'), ('int', 'Add(object value)'), ('void', 'Clear()'), ('bool', 'Contains(object value)'), ('int', 'IndexOf(object value)'),
+        ('void', 'Insert(int index, object value)'), ('void', 'Remove(object value)'), ('void', 'RemoveAt(int index)')],
+    'System.Collections.Generic.IDictionary': [('System.Collections.Generic.ICollection<{0}>', 'Keys'), ('System.Collections.Generic.ICollection<{1}>', 'Values')],
+    'System.Collections.Generic.IReadOnlyDictionary': [('System.Collections.Generic.IEnumerable<{0}>', 'Keys'), ('System.Collections.Generic.IEnumerable<{1}>', 'Values'), ('{1}', 'this[{0} key]')],
+    'UnityEngine.InputSystem.IInputActionCollection': [('UnityEngine.InputSystem.InputBinding?', 'bindingMask'), ('UnityEngine.InputSystem.Utilities.ReadOnlyArray<UnityEngine.InputSystem.InputDevice>?', 'devices'),
+        ('bool', 'Contains(UnityEngine.InputSystem.InputAction action)')]}
+WRITTEN = {'bindingMask', 'devices'}  # these have a setter too
 
 
 class Outline:
@@ -47,6 +76,8 @@ class Outline:
         needed has the members that code outside their class uses, chain(type) gives ': base(...)' where the base class cannot do without it."""
         self.chain = chain
         self.p, self.m, self.body = program, program.meta, body
+        self.loose = set()  # classes in which nothing is 'readonly' or 'in': the code was put into other classes, which C# does not allow then
+        self.imports = {}  # method: (library, entry point, convention, character set)
         self.starts, self.silent, self.needed, self._root = starts or {}, silent, needed, {}
         self.roots = {self.root(i) for i in needed if isinstance(i, int)} if needed is not None else None
 
@@ -68,12 +99,19 @@ class Outline:
     def access(self, index):
         """Access of a method. Code the compiler moved between classes needs members it could not reach otherwise; 'internal' changes nothing else."""
         word = ACCESS.get(self.m.methods[index].flags & 7, '')
-        if self.body and (self.needed is None or self.root(index) in self.roots): word = {'private': 'internal', 'private protected': 'protected internal', 'protected': 'protected internal'}.get(word, word)
+        top = self.root(index)
+        if self.p.type_image[self.m.methods[top].declaring] != self.p.type_image[self.m.methods[index].declaring] and top != index: return word if self.needed is None else self._wider(word, top)
+        if self.body and (self.needed is None or top in self.roots): word = {'private': 'internal', 'private protected': 'protected internal', 'protected': 'protected internal'}.get(word, word)
         return word
+
+    def _wider(self, word, top):
+        """An override in another assembly than the first declaration; both are ours if that one was asked for."""
+        return {'private protected': 'protected internal', 'protected': 'protected internal'}.get(word, word) if self.body and top in self.roots else word
 
     # ---- values ---------------------------------------------------------------------------------
     def enum_text(self, index, value):
         t, name = self.m.types[index], self.p.full_name(index)
+        if name in SHARED: return str(value)
         members = {}
         for f in range(t.fieldStart, t.fieldStart + t.fieldCount):
             if f in self.p.field_default:
@@ -127,7 +165,7 @@ class Outline:
             row, t = self.m.parameters[i], self.p.type(self.m.parameters[i].type)
             attrs = [self.p.full_name(self.m.methods[c].declaring) for c, _, _ in self.p.attributes(self.p.type_image[type_index], row.token)]
             prefix = 'params ' if 'System.ParamArrayAttribute' in attrs else ''
-            if t.byref: prefix = 'out ' if t.attrs & 3 == 2 else 'in ' if 'System.Runtime.CompilerServices.IsReadOnlyAttribute' in attrs else 'ref '
+            if t.byref: prefix = 'out ' if t.attrs & 3 == 2 else 'in ' if 'System.Runtime.CompilerServices.IsReadOnlyAttribute' in attrs and not (type_index in self.loose and not self.m.string(method.name).startswith('op_')) else 'ref '
             default = ''
             if i in self.p.param_default and not t.byref:
                 d = self.p.param_default[i]
@@ -158,7 +196,7 @@ class Outline:
         f = method.flags
         if owner.flags & 0x20: return ''
         s = self.access(index) + ' '
-        if f & 0x47 == 0x41 and '.' not in self.m.string(method.name): return 'public '  # generated classes hide their interface methods
+        if f & 0x47 == 0x41 and not dotted(self.m.string(method.name)): return 'public '  # generated classes hide their interface methods
         if f & 0x10: s += 'static '
         if f & 0x40:
             if f & 0x400: s += 'abstract ' if f & 0x100 else 'abstract override '
@@ -173,12 +211,21 @@ class Outline:
         text = self.body(index, pad) if self.body else None
         return text if text else ' { throw null; }\n'
 
+    def imported(self, index, name):
+        library, entry, convention, characters = self.imports[index]
+        more = ['EntryPoint = "%s"' % entry] if entry != name else []
+        if 1 < convention < 6: more.append('CallingConvention = System.Runtime.InteropServices.CallingConvention.%s' % {2: 'StdCall', 3: 'ThisCall', 4: 'FastCall'}.get(convention, 'Winapi'))
+        elif convention == 1: more.append('CallingConvention = System.Runtime.InteropServices.CallingConvention.Cdecl')
+        if characters in (0, 1): more.append('CharSet = System.Runtime.InteropServices.CharSet.%s' % ('Ansi', 'Unicode')[characters])
+        return '[System.Runtime.InteropServices.DllImport("%s"%s)]' % (library, ''.join(', ' + x for x in more))
+
     def method(self, type_index, index, pad):
         owner, x = self.m.types[type_index], self.m.methods[index]
         name = self.m.string(x.name)
         address = self.p.method_address(index)
         head = '%s// %s%s\n' % (pad, '0x%X' % address if address else 'no code', ' slot %d' % x.slot if x.slot != 0xFFFF else '')
         head += self.attributes(type_index, x.token, pad)
+        if index in self.imports: head += pad + self.imported(index, name) + '\n'
         params, returns, mod = ', '.join(self.params(type_index, x)), self.p.type(x.returns), self.modifiers(index, owner)
         result = ('ref ' if returns.byref else '') + self.p.name(returns)
         generics = self.p.generic_names(x.container)
@@ -188,9 +235,9 @@ class Outline:
         elif name in ('op_Implicit', 'op_Explicit'): line = '%s%s operator %s(%s)' % (mod, name[3:].lower(), result, params)
         elif name == 'Finalize' and x.flags & 0x40 and not x.paramCount: line = '~%s()' % self.p.simple_name(type_index)
         else:
-            if '.' in name: mod = 'extern ' if 'extern' in mod else ''
-            line = '%s%s %s%s(%s)' % (mod, result, legal(name) if '.' not in name else explicit(name), '<%s>' % ', '.join(generics) if generics else '', params)
-            if '.' not in name and 'override' not in mod: line += self.constraints(x.container)
+            if dotted(name): mod = 'extern ' if 'extern' in mod else ''
+            line = '%s%s %s%s(%s)' % (mod, result, explicit(name) if dotted(name) else legal(name), '<%s>' % ', '.join(generics) if generics else '', params)
+            if not dotted(name) and 'override' not in mod: line += self.constraints(x.container)
         return head + pad + line + self.body_of(index, pad)
 
     def accessor(self, type_index, index, word, pad, widest):
@@ -221,7 +268,9 @@ class Outline:
         if backing in fields:
             text += ''.join(self.attributes(type_index, self.m.fields[owner.fieldStart + fields[backing]].token, pad, 'field: ').splitlines(True))
             at = ' // 0x%X\n' % (self.p.field_offset(type_index, fields[backing]) & 0xFFFFFFFF)
-            if kind == 'event': return '%s%s%sevent %s %s;%s' % (text, pad, mod, result, title, at)
+            if kind == 'event':  # other classes may only add to an event, but the compiler has put such code there
+                free = self.body and (type_index, backing) in (self.needed or ()) and not lead.flags & 0x40
+                return '%s%s%s%s%s %s;%s' % (text, pad, mod, '' if free else 'event ', result, title, at)
             words = []
             for w, i in methods:
                 access = self.access(i)
@@ -276,7 +325,7 @@ class Outline:
             if ft.attrs & 0x80: text += inner + '[System.NonSerialized]\n'
             mod = {1: 'private ', 2: 'private protected ', 3: 'internal ', 4: 'protected ', 5: 'protected internal ', 6: 'public '}.get(ft.attrs & 7, '')
             literal = ft.attrs & 0x40
-            mod += 'const ' if literal else ('static ' if ft.attrs & 0x10 else '') + ('readonly ' if ft.attrs & 0x20 else '')
+            mod += 'const ' if literal else ('static ' if ft.attrs & 0x10 else '') + ('readonly ' if ft.attrs & 0x20 and index not in self.loose else '')
             value = ' = ' + self.value(p.constant(p.field_default[f]), ft) if literal and f in p.field_default else ''
             if ft.kind == VALUETYPE and m.string(m.types[ft.data].name).endswith('e__FixedBuffer'):
                 item = p.type(m.fields[m.types[ft.data].fieldStart].type)
@@ -292,6 +341,18 @@ class Outline:
                 pair = [('get', t.methodStart + row.getter if row.getter >= 0 else None), ('set', t.methodStart + row.setter if row.setter >= 0 else None)]
                 used.update(i for _, i in pair if i is not None)
                 text += '\n' + self.member(index, m.string(row.name), 'property', pair, inner, row.token)
+        lost = {}
+        for i in methods:
+            a = orphan(m, i) if i not in used else None
+            if a: lost.setdefault(m.string(m.methods[i].name).rpartition('.')[0] + '.' * ('.' in m.string(m.methods[i].name)) + a[2], []).append((a[1], i))
+        for name in [m.string(m.methods[i].name) for i in methods]:  # C# wants both operators of a pair; builds drop the one that is not used
+            other = {'op_Equality': 'op_Inequality', 'op_Inequality': 'op_Equality'}.get(name)
+            if other and self.body and not any(m.string(m.methods[i].name) == other for i in methods):
+                me = p.name(p.type(t.byval)) if not names else p.full_name(index)
+                text += '\n%s// not in the game\n%spublic static bool operator %s(%s a, %s b) { return !(a %s b); }\n' % (inner, inner, OPERATORS[other], me, me, OPERATORS[name])
+        for name, pair in lost.items():
+            used.update(i for _, i in pair)
+            text += '\n' + self.member(index, name, 'property', sorted(pair), inner, 0)
         if t.eventCount:
             for row in m.events[t.eventStart:t.eventStart + t.eventCount]:
                 pair = [('add', t.methodStart + row.add if row.add >= 0 else None), ('remove', t.methodStart + row.remove if row.remove >= 0 else None)]
@@ -300,6 +361,7 @@ class Outline:
         for i in methods:
             if self.silent and m.string(m.methods[i].name) in ('.ctor', '.cctor') and self.silent(i) and self.implied(t, i): continue
             if i not in used and (self.body or not generated(m.string(m.methods[i].name))): text += '\n' + self.method(index, i, inner)
+        if self.body and not os.environ.get('IL2CS_STRIPPED') and kind != 'interface': text += self.removed(t, methods, inner)
         if self.chain and not any(m.string(m.methods[i].name) == '.ctor' for i in methods) and self.chain(index):  # it was removed, because nothing in the game used it
             text += '\n%s// not in the game\n%sprotected %s()%s { throw null; }\n' % (inner, inner, ident(p.simple_name(index)), self.chain(index))
         if t.nestedCount:
@@ -308,6 +370,22 @@ class Outline:
         head, brace, rest = text.partition('\n%s{\n' % pad)
         if '*' in re.sub(r'//.*', '', rest): text = head.replace(access + ' ', access + ' unsafe ', 1) + brace + rest
         return text + pad + '}\n'
+
+    def removed(self, t, methods, pad):
+        """Members of interfaces that were dropped from the game, because nothing in it calls them."""
+        text, have = '', {self.m.string(self.m.methods[i].name).rpartition('.')[2] for i in methods}
+        for i in self.m.interfaces[t.interfaceStart:t.interfaceStart + t.interfaceCount] if t.interfaceCount else ():
+            face = self.p.name(self.p.type(i))
+            for returns, member in REMOVED.get(face.split('<')[0], ()):
+                word = re.match(r'\w+', member)[0]
+                getter = 'get_' + ('Item' if word == 'this' else word)
+                if '(' in member and word in have or '(' not in member and getter in have and (word not in WRITTEN or 'set_' + word in have): continue
+                args = split_arguments(face)
+                line = '%s %s.%s' % (returns, face, member)
+                for k, a in enumerate(args): line = line.replace('{%d}' % k, a)
+                both = '' if word not in WRITTEN else ' set { %s = value; }' % word if 'set_' + word in have else ' set { throw new System.NotSupportedException(); }'
+                text += '\n%s// not in the game\n%s%s\n' % (pad, pad, line + (' { throw new System.NotSupportedException(); }' if '(' in member else ' { get { throw new System.NotSupportedException(); }%s }' % both))
+        return text
 
     def opened(self, mod, field):
         if not self.body or self.needed is not None and field not in self.needed: return mod

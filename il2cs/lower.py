@@ -1,13 +1,14 @@
 """Turns cleaned C trees into operations on places: local storage by byte range, or memory reached from an object with an offset."""
 import ast
 import re
-from .world import Function
+from .world import Function, THREAD
 
 STACK = re.compile(r'_*[A-Za-z]*Stack(X?)Y?(_?)([0-9a-f]+)$|in_stack_([0-9a-f]+)$|local_([0-9a-f]+)$')
 PACKED = re.compile(r'_(\d+)_(\d+)_$')
 SMALL = (1, 2, 4, 8)
 COMPARE = {'==', '!=', '<', '>', '<=', '>='}
 FRAME = '<frame>'
+STACK_POINTER = ('id', 'register0x00000020')
 REAL, SIGNED = {4: 'float', 8: 'double'}, {1: 'sbyte', 2: 'short', 4: 'int', 8: 'longlong'}
 WHOLE_C = {'int', 'uint', 'longlong', 'ulonglong', 'short', 'ushort', 'sbyte', 'byte', 'char', 'long', 'ulong'}
 NUMERIC = WHOLE_C | {'float', 'double'}
@@ -54,8 +55,28 @@ class Lower:
         self.params = [n for _, n in params]
         self.only_buffers, self.temps, self.open = None, 0, []
         self.hidden = bool(params) and params[0][1] == '__return_storage_ptr__'
-        self.stray = {}
+        self.stray, self.found = {}, set()
+        if any(x == STACK_POINTER for x in self.everything()): self.offsets()
         self.strays({n: (t, count) for t, n, count in local if count})
+
+    def everything(self):
+        from .clean import walk
+        return walk(self.body)
+
+    def offsets(self):
+        """Places on the stack that are only given as a distance from the stack pointer."""
+        from .clean import rewrite
+        def named(t):
+            if t[0] == 'bin' and t[1] in ('+', '-') and strip(t[2]) == STACK_POINTER:
+                n = strip(t[3])
+                sign = -1 if t[1] == '-' else 1
+                if n[0] == 'un' and n[1] == '-': n, sign = strip(n[2]), -sign
+                if n[0] == 'num': return ('un', '&', ('id', 'stack0x%016x' % (sign * int(n[1].rstrip('uUlL'), 0) & (1 << 64) - 1)))
+            if t[0] == 'call' and t[1] == ('id', 'SUB81') and t[2][1] == ('num', '0') and strip(t[2][0])[0] == 'un' and strip(t[2][0])[1] == '&' and strip(t[2][0])[2][1].startswith('stack0x'): return t[2][0]
+            return t
+        self.body = rewrite(self.body, named)
+        for x in self.everything():
+            if x[0] == 'id' and re.match('stack0x[0-9a-f]{16}$', x[1]): self.found.add(x[1])
 
     def strays(self, counted):
         """Places on the stack without a declaration: '_x' is what starts at x but is wider, 'stack0xff…' a bare offset. What they are copied to or from tells their size."""
@@ -81,6 +102,7 @@ class Lower:
             for n, c in list(found.items()):
                 if c: self.local[n] = c; del found[n]
         for n in found:
+            if n in self.found: self.local[n] = 'undefined'
             if n.lstrip('_') in counted: self.local[n] = '%s[%d]' % counted[n.lstrip('_')]
 
     # ---- C types --------------------------------------------------------------------------------
@@ -158,7 +180,7 @@ class Lower:
         m = STACK.match(name)
         if not m: return name, 0
         if name.startswith('_') : raise Unsupported('overlapping stack name')
-        if m[4]: return FRAME, 0x10000 + int(m[4], 16)
+        if m[4]: return FRAME, 0x10000 + int(m[4], 16) if len(m[4]) < 16 else int(m[4], 16) - (1 << 64)
         if m[5]: return FRAME, -int(m[5], 16)
         return FRAME, int(m[3], 16) + (0 if m[1] else 0x10000) if m[1] or not m[2] else -int(m[3], 16)
 
@@ -500,6 +522,14 @@ class Lower:
             t = self.w.builtin.get(int(re.search(r'([0-9a-f]+)$', strip(args[0])[1])[1], 16)) if known else cls(args[0])
             c = self.pointee(self.ctype(args[1])) if not t else self.w.native.ctype(t).lstrip('=')
             return N('box', [self.deref(args[1], c)], t, 'Object*')
+        if n == 'memory_barrier':  # volatile fields
+            index = next((i for i, x in enumerate(self.w.m.methods) if self.w.m.string(x.name) == 'MemoryBarrier' and self.w.m.string(self.w.m.types[x.declaring].name) == 'Thread'), None)
+            if index is None: raise Unsupported('helper ' + n)
+            return N('call', [], Function('Thread__MemoryBarrier', 'void', [], [(index, (), ())], self.w.m), 'void')
+        if n == 'thread_statics':
+            owner = low(strip(args[0]))
+            if owner.k != 'class': raise Unsupported('thread data of an unknown class')
+            return N('addr', [N('load', [N('statics', [], owner.v)], (THREAD, (), 8))], None, 'void*')
         if n == 'unbox': return N('unbox', [low(args[0])], None, 'void*')
         if n == 'isinst': return N('as', [low(args[0])], cls(args[1]), 'void*')
         if n == 'raise_exception': return N('throw', [low(args[0])], None, 'void')

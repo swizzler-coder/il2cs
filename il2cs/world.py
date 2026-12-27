@@ -4,6 +4,7 @@ import os
 import re
 from .layout import DEFAULT
 from .native import Native
+from .unscramble import rename
 
 BASIC = {'void': 1, 'bool': 1, 'char': 1, 'sbyte': 1, 'byte': 1, 'undefined': 1, 'undefined1': 1, 'uchar': 1, 'schar': 1, 'wchar16': 2, 'short': 2, 'ushort': 2,
          'undefined2': 2, 'undefined3': 3, 'int3': 3, 'uint3': 3, 'int': 4, 'uint': 4, 'float': 4, 'undefined4': 4, 'wchar32': 4, 'dword': 4, 'undefined5': 5, 'int5': 5, 'uint5': 5,
@@ -11,6 +12,8 @@ BASIC = {'void': 1, 'bool': 1, 'char': 1, 'sbyte': 1, 'byte': 1, 'undefined': 1,
          'int16': 16, 'uint16': 16, 'float10': 10, 'float16': 16, 'size_t': 8}
 CPRIM = {'void': 1, 'bool': 2, 'wchar16': 3, 'sbyte': 4, 'byte': 5, 'short': 6, 'ushort': 7, 'int': 8, 'uint': 9, 'longlong': 10, 'ulonglong': 11, 'float': 12, 'double': 13, 'char': 4, 'uchar': 5}
 RAW = {'undefined', 'undefined1', 'undefined2', 'undefined3', 'undefined4', 'undefined5', 'undefined6', 'undefined7', 'undefined8', 'longlong', 'ulonglong', 'int', 'uint'}
+
+THREAD = 0x40000  # where the [ThreadStatic] fields are put behind the ordinary static ones
 
 
 def retree(t):
@@ -58,10 +61,13 @@ class World:
 
     def __init__(self, program, folder):
         program.load_stubs(folder)
-        self.folder, self.finals = folder, {}
+        self.folder, self.finals, self.imports, self.natives = folder, {}, {}, {}
         self.p, self.m, self.native = program, program.meta, Native(program)
         with open(os.path.join(folder, 'maps.json'), encoding='utf-8') as f: maps = json.load(f)
         self.types = {k: retree(v) for k, v in maps['types'].items()}
+        for k, t in self.types.items():  # the C text knows the types by the names they got in the export
+            self.native.names.setdefault(t, k)
+            self.native.taken.setdefault(k.lower(), t)
         self.builtin = self.native.builtin()
         self.gaps, self.hollow, self.reached, self.lenient = {}, {}, {}, None  # a list there collects problems instead of stopping at the first
         self.exact, self.constructors, self.chosen, self.checking = {}, None, set(), False
@@ -80,7 +86,7 @@ class World:
                 at = program.bin.at(int(c[2][7:], 16))
                 if at is not None: self.functions[cname(c[2])].empty = program.bin.data[at:at + 3] == b'\xc2\0\0' or program.bin.data[at:at + 1] == b'\xc3'
         self.renamed = {}  # helpers that were recognised only after the C text was written
-        for c in self.rows(folder, 'helpers.tsv'): self.helpers['il2cpp_' + c[1]], self.renamed['sub_' + c[0]] = c[2] or 'undefined8', 'il2cpp_' + c[1]
+        for c in self.rows(folder, 'helpers.tsv'): self.helpers['il2cpp_' + c[1]], self.renamed['sub_' + c[0]] = c[2] or 'undefined8', 'il2cpp_' + c[1]; self.renamed['runtime_' + c[0]] = 'il2cpp_' + c[1]
         for c in self.rows(folder, 'types.tsv'):
             if c[0] == 'E':
                 self.enums[c[1]] = int(c[2])
@@ -111,6 +117,7 @@ class World:
             if self.m.types[i].declaring < 0: self.by_name.setdefault((self.m.string(self.m.types[i].ns) + '.' + self.p.simple_name(i)).lstrip('.') + '`%d' % len(self.p.generic_names(self.m.types[i].container)), i)
         self.unity_object = self.by_name.get('UnityEngine.Object`0')
         self.delegate = self.by_name.get('System.MulticastDelegate`0')
+        rename(self)
 
     def rows(self, folder, name):
         with open(os.path.join(folder, name), encoding='utf-8') as f:
@@ -193,7 +200,7 @@ class World:
 
     def statics(self, t):
         key = ('static', t)
-        if key not in self._layout: self._layout[key] = [(o, n, self.plain(b), None) for o, n, b in self.native.statics(t)[1]]
+        if key not in self._layout: self._layout[key] = [(o, n, self.plain(b), None) for o, n, b in self.native.statics(t)[1] + [(THREAD + o, n, b) for o, n, b in self.native.thread_statics(t)]]
         return self._layout[key]
 
     def fixed(self, t):
@@ -236,7 +243,7 @@ class World:
         """The type parameters of a generic type or method."""
         if container < 0: return ()
         c = self.m.genericContainers[container]
-        return tuple(('var', self.m.string(self.m.genericParams[i].name), i) for i in range(c.start, c.start + c.count))
+        return tuple(('var', re.sub(r'\W', '_', self.m.string(self.m.genericParams[i].name)), i) for i in range(c.start, c.start + c.count))
 
     def constraints(self, t):
         """Types a type parameter has to derive from."""

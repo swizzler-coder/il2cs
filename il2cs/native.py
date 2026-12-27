@@ -66,13 +66,17 @@ class Native:
         text = '_'.join(reversed(chain)) + ''.join('_' + self.label(a) for a in r[2])
         return re.sub(r'\W', '_', text)[:120]
 
+    def clashes(self, name):
+        """Every type X also owns the names X_c (its class) and X_s (its static fields)."""
+        return name in self.taken or name + '_c' in self.taken or name + '_s' in self.taken or name[-2:] in ('_c', '_s') and name[:-2] in self.taken
+
     def struct(self, r):
         """Unique C name for a type, queued for layout."""
         if r not in self.names:
             base = name = self.label(r)
             if name[0].isdigit(): base = name = '_' + name
             n = 2
-            while name.lower() in self.taken: name, n = '%s__%d' % (base, n), n + 1
+            while self.clashes(name.lower()): name, n = '%s__%d' % (base, n), n + 1
             self.taken[name.lower()] = r
             self.names[r] = name
             self.queue.append(r)
@@ -165,6 +169,19 @@ class Native:
             if r[2]: offset = -(-at // al) * al
             rows.append((offset, self.m.string(f.name), b)); at = max(at, offset + size)
         return at, rows
+
+    def thread_statics(self, r):
+        """The [ThreadStatic] fields: they live in a block of their own, one behind the other."""
+        t, rows, at = self.m.types[r[1]], [], 0
+        for k in range(t.fieldCount):
+            f = self.m.fields[t.fieldStart + k]
+            ft = self.p.type(f.type)
+            if not ft.attrs & 0x10 or ft.attrs & 0x40 or r[2] or self.p.field_offset(r[1], k) >= 0: continue
+            b = self.bind(ft, r[2], ())
+            size, al = self.size_align(b)
+            offset = -(-at // al) * al
+            rows.append((offset, self.m.string(f.name), b)); at = offset + size
+        return rows
 
     def vtable(self, r):
         t, out = self.m.types[r[1]], []
@@ -328,7 +345,8 @@ class Native:
             if re.match(rb'\x48\x83\xEC\x28\x48\x8B\xC2\x48\x85\xD2\x74', whole): found[t] = ('array_check', 'void', ['void* array', 'void* value']); continue
             if re.match(rb'\x48\x83\xEC\x28\x48\x85\xC9\x74.\x48\x83\xC4\x28\xC3', whole, re.S): found[t] = ('null_check', 'void', ['void* value', 'void* trace']); continue
             if re.match(rb'\x48\x83\xEC\x28\x3B\x51\x18\x73.\x4C\x89\x44\xD1\x20', whole, re.S): found[t] = ('array_set', 'void', ['void* array', 'uint index', 'void* value']); continue
-            if whole.startswith(b'\xF0\x83\x0C\x24\x00\xC3'): found[t] = ('memory_barrier', 'void', []); continue
+            if code.startswith(b'\xF0\x83\x0C\x24\x00\xC3'): found[t] = ('memory_barrier', 'void', []); continue
+            if re.match(rb'\x8B\x89..\x00\x00\xE9', whole, re.S): found[t] = ('thread_statics', 'void*', ['Il2CppClass* klass']); continue
             if self.p.layout['flags'] and re.match(rb'(?:\x40?\x53)\x48\x83\xEC.(?:\x48\xC7\x44\x24.\xFE\xFF\xFF\xFF)?\x48\x8B\xD9\xF6\x81' + re.escape(struct.pack('<I', self.p.layout['flags'] - 1)), whole, re.S): found[t] = ('class_setup', 'void', ['Il2CppClass* klass']); continue
             if size > 0x60 and not self.p.old or not runtime[0] <= t <= runtime[1] and not self.p.old: continue
             returns = any(whole[k] == 0xC3 and (0x58 <= whole[k - 1] <= 0x5F or whole[k - 4:k - 1] == b'\x48\x83\xC4') for k in range(4, size))
@@ -740,6 +758,11 @@ class Native:
         votes = {a: n for a, n in self.metadata_init(code).items() if a not in named} if not p.old else {}
         for a, n in votes.items():
             if n > 0.8 * called[a] and n >= 5: named[a] = ('init_metadata', 'void*', ['void* global'])
+        for a in [a for a in votes if a in named]:  # the same without the memory barrier behind it
+            head = re.match(rb'\x48\x83\xEC\x28\xE8(....)\xF0\x83\x0C\x24\x00', p.bin.data[p.bin.at(a):p.bin.at(a) + 14], re.S)
+            inner = head and a + 9 + int.from_bytes(head[1], 'little', signed=True)
+            for t in called:
+                if head and t not in named and self.follow(t)[-1] == inner: named[t] = ('init_metadata', 'void*', ['void* global'])
         with open(os.path.join(folder, 'layout.tsv'), 'w', newline='\n') as f:
             for k, v in p.layout.items(): f.write('%s\t%X\n' % (k, v))
         with open(os.path.join(folder, 'noreturn.tsv'), 'w', newline='\n') as f:
@@ -780,6 +803,7 @@ class Native:
                 index, cls, own = items[0]
                 name = base = self.method_label(index, cls, own)
                 ret, args, same = self.merged(items)
+                if a and not same and len(args) > 4 and (p.bin.data[p.bin.at(a)] == 0xC3 or p.bin.data[p.bin.at(a):p.bin.at(a) + 3] == b'\xC2\0\0'): args = [('void*', 'a%d' % i) for i in range(4)]  # arguments on the stack would hide the locals of every caller
                 if a in self.boxed: args = self.box(args, items)
                 if not same: name = base = 'shared_%X' % a
                 n = 2

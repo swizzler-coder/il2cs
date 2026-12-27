@@ -13,7 +13,7 @@ def called(e):
 
 
 DROPPED = ('il2cpp_init_metadata', 'il2cpp_write_barrier', 'il2cpp_class_init', 'il2cpp_class_setup', 'il2cpp_method_setup',
-           'il2cpp_null_check', 'il2cpp_array_check', 'il2cpp_memory_barrier')
+           'il2cpp_null_check', 'il2cpp_array_check')
 
 
 def strip_cast(e):
@@ -392,9 +392,13 @@ class Cleaner:
         return find(inner(body))
 
     def run(self, body):
+        def resolved(e):
+            """The function that loads a global returns what it loaded."""
+            return e[2][0][2] if isinstance(e, tuple) and e and (called(e) or '').startswith('il2cpp_init_metadata') and e[2] and e[2][0][:2] == ('un', '&') else e
         def turned(t):
             """Generic methods of interfaces are called as f(method, object, arguments)."""
             if t[0] == 'assign' and t[1] == '=' and t[2][0] == 'id' and t[2][1].endswith('_Method'): return ('num', '0')  # a register that was kept equal to it
+            if t[0] != 'expr': t = tuple(resolved(x) if isinstance(x, tuple) else [resolved(y) for y in x] if isinstance(x, list) else x for x in t)
             return ('call', t[1], t[2][1:] + [t[2][0]]) if t[0] == 'call' and t[1][0] == 'id' and len(t[2]) > 1 and strip_cast(t[2][0]) == ('id', t[1][1] + '_Method') else t
         body = rounding(rewrite(self.guards(thrown(body)), turned))
         if self.generic:
@@ -411,12 +415,13 @@ class Cleaner:
             alone = {x: rows[0] for x, rows in self.lookups.items() if all(r == rows[0] for r in rows)}
             if alone: body = rewrite(body, lambda t: self.invoke(t, alone))
             if body == before: break
-        body = self.settled(self.circles(body))
+        body = self.halves(self.settled(self.circles(body)), True)
         if any(x[0] == 'assign' and x[2][0] == 'id' and self.fixed(x[3]) for x in walk(body)): body = self.carried(body)
         return body
 
     def fixed(self, e):
         e = strip_cast(e)
+        if self.generic and e == ('arrow', ('id', 'method'), 'klass'): return e  # the way to the run-time table
         return e if e[0] == 'id' and (type_global(e) or e[1].endswith('_Method') or '_Method__' in e[1]) else None
 
     def carried(self, body):
@@ -425,6 +430,10 @@ class Cleaner:
 
         def value(e, env):
             if not env: return e
+            e = known(e, env)
+            return rewrite(e, self.lookup) if self.generic else e
+
+        def known(e, env):
             if e[0] == 'assign' and e[2][0] == 'id': return ('assign', e[1], e[2], rewrite(e[3], lambda t: env.get(t, t) if t[0] == 'id' else t))
             return rewrite(e, lambda t: env.get(t, t) if t[0] == 'id' else t)
 
@@ -476,6 +485,39 @@ class Cleaner:
         if not fixed: return body
         body = rewrite(body, lambda t: ('drop',) if t[0] == 'expr' and t[1][0] == 'assign' and t[1][2] in fixed else t)
         return rewrite(self.without(body), lambda t: fixed.get(t, t) if t[0] == 'id' else t)
+
+    def halves(self, body, top=False):
+        """A number that is stored as two halves, one behind the other: x._0_4_ = SUB84(v, 0); x._4_4_ = (int)((ulonglong)v >> 0x20);"""
+        def low(e):
+            e = strip_cast(e)
+            return strip_cast(e[2][0]) if e[0] == 'call' and e[1] == ('id', 'SUB84') and constant(strip_cast(e[2][1])) == 0 else None
+        def high(e):
+            e = strip_cast(e)
+            if e[0] == 'bin' and e[1] == '>>' and constant(strip_cast(e[3])) == 32: return strip_cast(e[2])
+            return strip_cast(e[2][0]) if e[0] == 'call' and e[1] == ('id', 'SUB84') and constant(strip_cast(e[2][1])) == 4 else None
+        def half(s, which, part):
+            if s[0] != 'expr' or s[1][0] != 'assign' or s[1][1] != '=': return None
+            to, v = s[1][2], which(s[1][3])
+            return (to[1], v) if v and v[0] == 'id' and to[0] == 'dot' and to[2] == part else None
+        def joined(t):
+            if t[0] != 'call' or t[1] != ('id', 'CONCAT44'): return t
+            v, u = high(t[2][0]), low(t[2][1])  # the lower half of a number and of its negation are the same
+            return v if v and u and (v == u or given.get(v) == [('un', '-', u)] or given.get(u) == [('un', '-', v)]) else t
+        if top:
+            given = {}
+            for x in walk(body):
+                if x[0] == 'assign' and x[2][0] == 'id': given.setdefault(x[2], []).append(strip_cast(x[3]) if x[1] == '=' else None)
+            body = rewrite(body, joined)
+        out = []
+        for i, s in enumerate(body):
+            a = half(s, low, '_0_4_') or half(s, high, '_4_4_')
+            hit = None
+            for t in body[i + 1:i + 8] if a else ():
+                if (half(t, high, '_4_4_') if half(s, low, '_0_4_') else half(t, low, '_0_4_')) == a: hit = t; break
+                if t[0] != 'expr' or any(x[0] == 'assign' and x[2] == a[1] or x[0] == 'call' and not (called(x) or '').startswith('SUB') or x == a[0] and t[1][2] != x for x in walk(t)): break
+            if hit: body[body.index(hit, i)] = ('drop',); s = ('expr', ('assign', '=', a[0], a[1]))
+            out.append(tuple(self.halves(x) if isinstance(x, list) and s[0] != 'expr' else x for x in s))
+        return [s for s in out if s != ('drop',)]
 
     def without(self, body):
         return [tuple(self.without(x) if isinstance(x, list) and s[0] != 'expr' else x for x in s) for s in body if s != ('drop',)]

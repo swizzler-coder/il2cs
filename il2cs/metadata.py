@@ -63,6 +63,7 @@ class Metadata:
     def __init__(self, path):
         with open(path, 'rb') as f:
             self.data = d = f.read()
+        self.added = []
         magic, self.version = struct.unpack_from('<Ii', d)
         if magic != MAGIC:
             raise ValueError('metadata is encrypted or damaged (magic %#x)' % magic)
@@ -95,7 +96,13 @@ class Metadata:
             raise ValueError('layout of %s does not fit version %s' % (key, self.version))
         return [row._make(x) for x in layout.iter_unpack(self.data[start:start + size])]
 
+    def named(self, name):
+        """An index for a name that is not in the file."""
+        self.added.append(name)
+        return (1 << 40) + len(self.added) - 1
+
     def string(self, index):
+        if index >> 40: return self.added[index - (1 << 40)]
         start = self.sections['string'][0] + index
         return self.data[start:self.data.index(b'\0', start)].decode('utf-8', 'replace')
 
