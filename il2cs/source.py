@@ -21,7 +21,7 @@ from .write import Writer
 STATE = {}
 
 
-def start(binary, metadata, native, bodies, assemblies=()):
+def start(binary, metadata, native, bodies, assemblies=(), compiled=()):
     sys.setrecursionlimit(20000)
     w = World(Program(binary, metadata), native)
     w.chosen = {i for i, image in enumerate(w.m.images) if w.m.string(image.name)[:-4] in assemblies}
@@ -38,7 +38,8 @@ def start(binary, metadata, native, bodies, assemblies=()):
             l = lifted(w, names, item, json.loads(f.readline())['c'])
         return Constructor(l) if l.param else None
     w.constructors = Constructors(w, names, make)
-    STATE.update(world=w, names=names, bodies=bodies)
+    STATE.update(world=w, names=names, bodies=bodies, compiled=compiled)
+    STATE.pop('library', None)
 
 
 def constructors(world, bodies):
@@ -134,7 +135,7 @@ def expand(world, f):
         g = Parser(world.extra[n], world.names).function()
         args = call[2]
         if g[0] != 'void' and g[1] != 'void' and not target or len(g[2]) > len(args): return [s]
-        code = Cleaner().run(g[4])
+        code = Cleaner(None, world.runtime).run(g[4])
         if not target and not [x for x in code if x != ('return', None)]: return []  # only checks that C# does itself
         result = ('id', 'result') if target else None
         code = boolean(code) if target else code
@@ -189,7 +190,7 @@ def lifted(world, names, item, text):
 
 def lifted_from(world, names, item, text):
     f = Parser(text, world.names).function()
-    body = Cleaner((lambda kind, n: world.generic_name(item, kind, n)) if item[1] or item[2] else None).run(f[4])
+    body = Cleaner((lambda kind, n: world.generic_name(item, kind, n)) if item[1] or item[2] else None, world.runtime).run(f[4])
     f = f[:3] + (list(f[3]) + sorted({('Object*', x[3][1], None) for x in walk(body) if x[0] == 'try'}), body)
     names.stand_in(item)
     l = Lift(world, names, item, expand(world, f))
@@ -222,8 +223,9 @@ def chunk(rows):
 
 
 def check(rows):
-    """Runs functions as they were decompiled and as they were recovered and compares what they do."""
-    from . import verify
+    """Runs functions as they were decompiled and as they were recovered (or compiled again) and compares what they do."""
+    from . import ilrun, verify
+    if STATE.get('compiled') and 'library' not in STATE: STATE['library'] = ilrun.Library(STATE['world'], STATE['names'], STATE['compiled'])
     out, w = [], STATE['world']
     w.checking = True
     with open(STATE['bodies'], 'rb') as f:
@@ -239,7 +241,7 @@ def check(rows):
             except Exception: continue
             seen, first = collections.Counter(), {}
             for seed in range(seeds):
-                try: x = verify.compare(w, l, seed)
+                try: x = ilrun.compare(STATE['library'], l, item, seed) if STATE.get('compiled') else verify.compare(w, l, seed)
                 except verify.Differs as e: x = 'differs: ' + str(e)
                 except verify.Stop as e: x = 'unknown: ' + str(e)
                 except Exception as e:
@@ -251,9 +253,9 @@ def check(rows):
     return out
 
 
-def check_all(paths, assemblies, output, seeds=16, workers=6, only=None):
-    """Compares every recovered function with the original and writes the differences to a table."""
-    paths = (*paths, tuple(sorted(assemblies)))
+def check_all(paths, assemblies, output, seeds=16, workers=6, only=None, compiled=()):
+    """Compares every recovered function with the original and writes the differences to a table. 'compiled' has the files made from the C# code, if they are to be compared."""
+    paths = (*paths, tuple(sorted(assemblies)), tuple(compiled))
     start(*paths)
     rows = [r for r in wanted(STATE['world'], paths[3], assemblies) if not only or re.search(only, r[3])]
     rows.sort(key=lambda r: -r[1])

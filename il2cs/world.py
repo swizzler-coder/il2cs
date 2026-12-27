@@ -2,7 +2,8 @@
 import json
 import os
 import re
-from .native import VTABLE, Native
+from .layout import DEFAULT
+from .native import Native
 
 BASIC = {'void': 1, 'bool': 1, 'char': 1, 'sbyte': 1, 'byte': 1, 'undefined': 1, 'undefined1': 1, 'uchar': 1, 'schar': 1, 'wchar16': 2, 'short': 2, 'ushort': 2,
          'undefined2': 2, 'undefined3': 3, 'int3': 3, 'uint3': 3, 'int': 4, 'uint': 4, 'float': 4, 'undefined4': 4, 'wchar32': 4, 'dword': 4, 'undefined5': 5, 'int5': 5, 'uint5': 5,
@@ -63,7 +64,8 @@ class World:
         self.builtin = self.native.builtin()
         self.gaps, self.hollow, self.reached = {}, {}, {}
         self.exact, self.constructors, self.chosen, self.checking = {}, None, set(), False
-        self.vtable = VTABLE.get(program.meta.version, 0x138)
+        self.runtime = program._layout = {**DEFAULT, **{c[0]: int(c[1], 16) for c in self.rows(folder, 'layout.tsv')}} if os.path.exists(os.path.join(folder, 'layout.tsv')) else program.layout
+        self.vtable = self.runtime['vtable']
         self.globals = {cname(k): v for k, v in maps['globals'].items()}
         self.catches = {}  # number of a catch block, as the decompile step counts them: type of the exception
         for c in self.rows(folder, 'catches.tsv'):
@@ -90,13 +92,13 @@ class World:
                     if len(f) == 3: fields[f[2]] = (int(f[0]), 'code*' if f[1].startswith('fn:') else f[1].lstrip('='))
                 self.structs[c[1] + ('_s' if c[0] == 'T' else '')] = (int(c[2]), fields)
             elif c[0] == 'V':
-                fields = {'static_fields': (0xB8, c[1] + '_s*'), 'cctor_finished': (0xE4, 'int')}
+                fields = {'static_fields': (0xB8, c[1] + '_s*'), 'cctor_finished': (self.runtime['finished'], 'int')}
                 for i, x in enumerate(c[3:]): fields['vt' + x.split('|')[0]] = (int(c[2]) + 16 * i, 'VirtualInvokeData')
                 self.structs[c[1] + '_c'] = (int(c[2]) + 16 * len(c[3:]), fields)
             elif c[0] == 'A':
                 self.arrays[c[1]] = (c[2].lstrip('='), int(c[3]))
                 self.structs[c[1]] = (0x20, {'klass': (0, 'Il2CppClass*'), 'monitor': (8, 'void*'), 'bounds': (16, 'void*'), 'max_length': (24, 'ulonglong'), 'm_Items': (0x20, c[2].lstrip('=') + '[]')})
-        self.structs.update({'Il2CppClass': (0x138, {}), 'Il2CppType': (16, {}), 'Object': (16, {'klass': (0, 'Il2CppClass*'), 'monitor': (8, 'void*')}),
+        self.structs.update({'Il2CppClass': (self.vtable, {}), 'Il2CppType': (16, {}), 'Object': (16, {'klass': (0, 'Il2CppClass*'), 'monitor': (8, 'void*')}),
                              'MethodInfo': (0x58, {'methodPointer': (0, 'void*'), 'klass': (0x20, 'Il2CppClass*'), 'rgctx_data': (0x38, 'void**')}),
                              'VirtualInvokeData': (16, {'methodPtr': (0, 'void*'), 'method': (8, 'MethodInfo*')}),
                              'System_String': (0x18, {'klass': (0, 'Il2CppClass*'), 'monitor': (8, 'void*'), '_stringLength': (16, 'int'), '_firstChar': (20, 'wchar16')})})
@@ -192,6 +194,15 @@ class World:
         if key not in self._layout: self._layout[key] = [(o, n, self.plain(b), None) for o, n, b in self.native.statics(t)[1]]
         return self._layout[key]
 
+    def fixed(self, t):
+        """The bytes of the static fields that get their value once and for all."""
+        key = ('fixed', t)
+        if key not in self._layout:
+            d, names = self.m.types[t[1]] if t[0] == 'def' else None, set()
+            if d is not None and d.fieldCount: names = {self.m.string(f.name) for f in self.m.fields[d.fieldStart:d.fieldStart + d.fieldCount] if self.p.type(f.type).attrs & 0x30 == 0x30}
+            self._layout[key] = frozenset(o + i for o, n, ft, _ in self.statics(t) if n in names for i in range(self.size(ft) if self.is_value(ft) else 8))
+        return self._layout[key]
+
     def leaves(self, t, base=0):
         """[(offset, size, type, path)] of a value type, down to primitives."""
         rows = self.layout(t) if self.is_value(t) else []
@@ -256,7 +267,7 @@ class World:
     def number(self, t):
         """The number of the type definition behind a type; ints and so on have one too."""
         if t[0] == 'def': return t[1]
-        name = {2: 'Boolean', 3: 'Char', 4: 'SByte', 5: 'Byte', 6: 'Int16', 7: 'UInt16', 8: 'Int32', 9: 'UInt32', 10: 'Int64', 11: 'UInt64', 12: 'Single', 13: 'Double', 24: 'IntPtr', 25: 'UIntPtr'}.get(t[1]) if t[0] == 'prim' else None
+        name = {2: 'Boolean', 3: 'Char', 4: 'SByte', 5: 'Byte', 6: 'Int16', 7: 'UInt16', 8: 'Int32', 9: 'UInt32', 10: 'Int64', 11: 'UInt64', 12: 'Single', 13: 'Double', 14: 'String', 24: 'IntPtr', 25: 'UIntPtr', 28: 'Object'}.get(t[1]) if t[0] == 'prim' else None
         return self.by_name.get('System.%s`0' % name) if name else None
 
     def sees(self, a, b):

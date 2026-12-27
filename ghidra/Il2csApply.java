@@ -84,7 +84,9 @@ public class Il2csApply extends GhidraScript {
 			{ "longlong", LongLongDataType.dataType }, { "ulonglong", UnsignedLongLongDataType.dataType },
 			{ "float", FloatDataType.dataType }, { "double", DoubleDataType.dataType } };
 		for (Object[] b : basic) types.put((String) b[0], (DataType) b[1]);
-		struct("Il2CppClass", 0x138); struct("Il2CppType", 16); struct("MethodInfo", 0x58); struct("Object", 16); struct("VirtualInvokeData", 16);
+		Map<String, Integer> layout = new HashMap<>(Map.of("vtable", 0x138, "finished", 0xE4));
+		if (Files.exists(Paths.get(folder, "layout.tsv"))) for (String row : lines(folder, "layout.tsv")) layout.put(row.split("\t")[0], Integer.parseInt(row.split("\t")[1], 16));
+		struct("Il2CppClass", layout.get("vtable")); struct("Il2CppType", 16); struct("MethodInfo", 0x58); struct("Object", 16); struct("VirtualInvokeData", 16);
 		StructureDataType v = new StructureDataType(path, "VirtualInvokeData", 16, dtm);
 		field(v, 0, "void*", "methodPtr"); field(v, 8, "MethodInfo*", "method"); commit(v);
 		StructureDataType o = new StructureDataType(path, "Object", 16, dtm);
@@ -127,7 +129,7 @@ public class Il2csApply extends GhidraScript {
 			else if (c[0].equals("V")) {
 				int base = Integer.parseInt(c[2]), n = c[3].isEmpty() ? 0 : c.length - 3;
 				StructureDataType s = new StructureDataType(path, c[1] + "_c", base + 16 * n, dtm);
-				field(s, 0xB8, c[1] + "_s*", "static_fields"); field(s, 0xE4, "int", "cctor_finished");
+				field(s, 0xB8, c[1] + "_s*", "static_fields"); field(s, layout.get("finished"), "int", "cctor_finished");
 				for (int i = 0; i < n; i++) {
 					int q = c[3 + i].indexOf('|');
 					if (q < 0) field(s, base + 16 * i, "VirtualInvokeData", "vt" + c[3 + i]);

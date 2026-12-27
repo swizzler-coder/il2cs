@@ -4,8 +4,9 @@ import os
 import re
 import struct
 from .flow import everything, lists, nodes
-from .lift import BOOL, DOUBLE, FLOAT, INT, OBJECT, STRING, UINT, Failure, bare, same
+from .lift import BOOL, DOUBLE, FLOAT, INT, OBJECT, STRING, UINT, Failure, bare, same, strip_numbers
 from .lower import N, Unsupported
+from .tidy import degrees, times
 from .names import CHAR, legal
 from .outline import OPERATORS, Outline, quote, short_float
 from .tidy import LEAVE, negate
@@ -53,17 +54,19 @@ class Writer:
         """The statements at the start of a constructor that can stand at the declaration of a field instead: [(field, text)]."""
         l, m = self.l, self.w.m
         if l.sig.name not in ('.ctor', '.cctor') or self.w.is_value(l.sig.owner) and l.sig.name == '.ctor' or l.sig.owner[0] != 'def': return
-        t, before = m.types[l.sig.owner[1]], -1
+        t, before, rows = m.types[l.sig.owner[1]], -1, []
         order = {m.string(m.fields[f].name): f for f in range(t.fieldStart, t.fieldStart + t.fieldCount)}
         for s in statements:
-            if s.k != 'set' or s.a[0].k not in ('load', 'cell') or any(n.k in ('cell', 'caught') for n in nodes(s.a[1])): return
+            if s.k != 'set' or s.a[0].k not in ('load', 'cell') or any(n.k in ('cell', 'caught') for n in nodes(s.a[1])): break
             root, steps, _ = l.place(s.a[0])
-            if len(steps) != 1 or steps[0][0] != 'f' or steps[0][2][:2] != l.sig.owner[:2] or order.get(steps[0][1], -1) <= before: return
-            if isinstance(root, tuple) != l.sig.static: return
+            if len(steps) != 1 or steps[0][0] != 'f' or steps[0][2][:2] != l.sig.owner[:2] or steps[0][1] not in order or steps[0][1] in (r[0] for r in rows): break
+            fixed = all(n.k in ('num', 'null', 'zero', 'text', 'typed', 'cast', 'conv', 'make', 'un') for n in nodes(s.a[1]))  # the compiler stores fixed values in any order
+            if not fixed and order[steps[0][1]] <= before or isinstance(root, tuple) != l.sig.static: break
             text = self.assignment(s)
-            if text.count('; ') or ' = ' not in text or not text.split(' = ', 1)[0].endswith(self.member(steps[0][2], steps[0][1])): return
-            before = order[steps[0][1]]
-            self.inits.append((steps[0][1], text.split(' = ', 1)[1]))
+            if text.count('; ') or ' = ' not in text or not text.split(' = ', 1)[0].endswith(self.member(steps[0][2], steps[0][1])): break
+            if not fixed: before = order[steps[0][1]]
+            rows.append((steps[0][1], text.split(' = ', 1)[1]))
+        self.inits = rows
 
     # ---- who may use what -----------------------------------------------------------------------
     def allowed(self, owner, access, own):
@@ -548,6 +551,11 @@ class Writer:
             if sig: self.met(sig.index, t)
             return 'new %s(%s)' % (self.names.type(t), ', '.join(self.arguments(sig, n.a)) if sig else ''), 100
         if k == 'make': return self.make(n)
+        if k == 'vec':
+            op, t, how = n.v
+            if how == 'v': return '-' + self.give(n.a[0], t, 91), 90
+            a, b = (self.give(x, t if h == 'v' else FLOAT, LEVEL[op] + i) for i, (x, h) in enumerate(zip(n.a, how)))
+            return '%s %s %s' % (a, op, b), LEVEL[op]
         if k == 'newarr':
             e, tail = n.v[1], ''
             if len(n.a) > 1: return 'new %s[] { %s }' % (self.names.type(e), ', '.join(self.give(x, e) for x in n.a[1:])), 100
@@ -687,6 +695,26 @@ class Writer:
         if f: return '%s.%s(%s)' % ('UnityEngine.Mathf' if single else 'System.Math', f, self.give(args[0], t)), 100
         raise Failure('math ' + name)
 
+    def angles(self, sig, args):
+        """Quaternion.Euler(x, y, z) and q.eulerAngles, whose code compilers copy into the caller."""
+        m, d = self.w.m, self.w.m.types[sig.owner[1]]
+        if self.w.p.full_name(sig.owner[1]) != 'UnityEngine.Quaternion': return None
+        there = {(m.string(m.methods[i].name), m.methods[i].paramCount) for i in range(d.methodStart, d.methodStart + d.methodCount)}
+        x, name = strip_numbers(args[0]), self.names.type(sig.owner)
+        if sig.name == 'Internal_MakePositive':
+            y = times(x, 57.29578)
+            y = y and strip_numbers(y)
+            while y is not None and y.k == 'load' and y.v[0] == 0 and not y.v[1]: y = strip_numbers(y.a[0])
+            if y is None or y.k != 'call' or ('get_eulerAngles', 0) not in there: return None
+            inner, given = self.l.target(y)
+            return self.give(given[0], sig.owner, 100) + '.eulerAngles' if inner.name == 'Internal_ToEulerRad' else None
+        y = times(x, 0.017453292) if x.k == 'vec' else None
+        if y is not None and strip_numbers(y).k == 'make' and len(strip_numbers(y).a) == 3 and ('Euler', 3) in there: return '%s.Euler(%s)' % (name, ', '.join(self.give(z, FLOAT) for z in strip_numbers(y).a))
+        if y is not None and ('Euler', 1) in there: return '%s.Euler(%s)' % (name, self.give(y, sig.params[0][0]))
+        rows = [degrees(y) for y in x.a] if x.k == 'make' else [None]
+        if any(y is None for y in rows) or ('Euler', 3) not in there: return None
+        return '%s.Euler(%s)' % (name, ', '.join(self.give(y, FLOAT) for y in rows))
+
     def make(self, n):
         t, m = n.v, self.w.m
         rows = self.w.layout(t)
@@ -790,7 +818,8 @@ class Writer:
                     if not steps or steps[0][0] != 'i': text += '[0]'
             if text is None:
                 if steps and steps[0] == ('at',) and r.k in ('addr', 'ref'): text = self.wrap(self.place(r.a[0]), 100)
-                else: text = self.wrap(self.value(root), 100 if steps else 0)
+                elif steps: text = self.wrap(self.value(root), 100)
+                else: text, level = self.value(root)
         else:
             text = root if isinstance(root, str) else self.name(root)
         for i, s in enumerate(steps):
@@ -856,7 +885,13 @@ class Writer:
         owner = self.names.type(sig.owner)
         if sig.static:
             given = args
-            if sig.name == 'GetTypeFromHandle' and bare(args[0]).k == 'typeref': return 'typeof(%s)' % self.names.type(bare(args[0]).v), 100
+            if sig.name == 'GetTypeFromHandle':
+                x = strip_numbers(args[0])
+                while x.k == 'make' and len(x.a) == 1: x = strip_numbers(x.a[0])
+                if x.k == 'typeref': return 'typeof(%s)' % self.names.type(x.v), 100
+            if sig.name in ('Internal_FromEulerRad', 'Internal_MakePositive'):
+                text = self.angles(sig, args)
+                if text: return text, 100
             if special and sig.name.startswith('op_'):
                 t = [p[0] for p in sig.params]
                 if sig.name in ('op_Implicit', 'op_Explicit') and args[0].k == 'null': return '(%s)(%s)null' % (self.names.type(sig.returns), self.names.type(t[0])), 90
@@ -873,7 +908,9 @@ class Writer:
             r, given = args[0], args[1:]
             x = bare(r)
             if w.is_value(sig.owner):
-                head = self.wrap(self.place(x.a[0]) if sig.owner not in self.l.around(x) else self.convert(x.a[0], sig.owner), 100) if x.k in ('ref', 'addr') else self.reference(x) if x.k == 'cell' and x.v.var.type and x.v.var.type[0] == 'ptr' else self.give(x, sig.owner, 100)
+                direct = sig.owner not in self.l.around(x) if x.k in ('ref', 'addr') else False
+                if direct and sig.owner[0] == 'prim' and (self.l.typ(x.a[0]) or ('',))[0] == 'prim' and self.l.typ(x.a[0]) != sig.owner and w.size(self.l.typ(x.a[0])) == w.size(sig.owner): direct = False  # uint.ToString is another method than int.ToString
+                head = self.wrap(self.place(x.a[0]) if direct else self.convert(x.a[0], sig.owner), 100) if x.k in ('ref', 'addr') else self.reference(x) if x.k == 'cell' and x.v.var.type and x.v.var.type[0] == 'ptr' else self.give(x, sig.owner, 100)
             else:
                 have = self.l.typ(r)
                 if x.k == 'null': raise Failure('call on nothing')
@@ -896,9 +933,26 @@ class Writer:
         if '.' in sig.name and sig.name != '.ctor':  # an interface method that is only reachable through the interface
             kind, name = sig.name.replace('+', '.').rsplit('.', 1)
             prefix = '((%s)%s).' % (kind, head)
+        elif not sig.static:
+            here = self.l.sig.owner if head == 'this' else w.parent(self.l.sig.owner) if head == 'base' else self.l.typ(args[0])
+            if here and self.hijacked(sig, here):  # say which class is meant
+                up = w.parent(here) if head == 'this' and not getattr(n, 'virtual', False) else None
+                prefix = 'base.' if up and not self.hijacked(sig, up) else '((%s)%s).' % (owner, 'this' if head == 'base' else head)
         name = legal(sig.name.rsplit('.', 1)[-1]) if '.' in sig.name else legal(sig.name)
         own = '<%s>' % ', '.join(map(self.names.type, sig.own)) if sig.own else ''
         return '%s%s%s(%s)' % (prefix, name, own, ', '.join(self.arguments(sig, given))), 100
+
+    def hijacked(self, sig, have):
+        """Would C# rather call a method of the same name that a class further down has?"""
+        m, count = self.w.m, len(sig.params)
+        for t in self.w.ancestry(have) if self.w.is_reference(have) and any(t[0] == 'def' and t[1] == sig.owner[1] for t in self.w.ancestry(have)) else ():
+            if t[0] != 'def' or t[1] == sig.owner[1]: return False
+            d = m.types[t[1]]
+            for i in range(d.methodStart, d.methodStart + d.methodCount) if d.methodCount else ():
+                x = m.methods[i]
+                if m.string(x.name) != sig.name or x.flags & 0x40 and not x.flags & 0x100: continue
+                if x.paramCount - sum(x.paramStart + k in self.w.p.param_default for k in range(x.paramCount)) <= count <= x.paramCount: return True
+        return False
 
     def inner(self, n):
         x = bare(n)

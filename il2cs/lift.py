@@ -146,10 +146,24 @@ class Lift:
                     if n.k == 'cell' and n.v.agg and (n.v.store, n.v.lo) in places: vote((n.v.store, n.v.lo), n.v.agg, 4)
             if s.k != 'set' or s.a[0].k != 'cell': continue
             x, to = bare(s.a[1]), s.a[0].v
-            if x.k != 'load' or len(x.a) > 1 or x.v[2] > 16: continue
+            if x.k == 'cell' and x.v.size <= 16:  # a piece of another struct at the same offset
+                for lo, t in whole.get(x.v.store, {}).items():
+                    if lo <= x.v.lo < lo + w.size(t) and (to.store, to.lo - x.v.lo + lo) in places: vote((to.store, to.lo - x.v.lo + lo), t, 4)
+            if x.k != 'load' or x.v[2] > 16: continue
             base = x.a[0]
             t = w.tree(base.c[:-1]) if base.c and base.c.endswith('*') else None
+            if t and t[0] == 'array' and w.is_value(t[1]) and w.layout(t[1]) and x.v[0] >= 0x20 and (len(x.a) == 1 or x.v[1] == (w.size(t[1]),)):  # a piece of an element
+                at = to.lo - (x.v[0] - 0x20) % w.size(t[1])
+                if (to.store, at) in places: vote((to.store, at), t[1], 4)
+            if len(x.a) > 1: continue
             if t and w.is_value(t) and w.layout(t) and (to.store, to.lo - x.v[0]) in places: vote((to.store, to.lo - x.v[0]), t, 4)
+        sure = {k: full[k, t] for k in places for t, x in votes[k].items() if x >= 4 and x == max(votes[k].values()) and (k, t) in full}
+        for s in everything(self.body):  # and a copy of a struct that is known by now
+            x = bare(s.a[1]) if s.k == 'set' and s.a[0].k == 'cell' else None
+            if not x or x.k != 'cell' or x.v.size > 16: continue
+            for (store, lo), t in sure.items():
+                at = s.a[0].v.store, s.a[0].v.lo - x.v.lo + lo
+                if store == x.v.store and lo <= x.v.lo < lo + w.size(t) and at in places and at not in sure: vote(at, t, 4)
         for k, rows in places.items():
             best = max(votes[k].values())
             for n in rows:
@@ -778,6 +792,7 @@ class Lift:
         if k == 'caught': return n.v
         if k in ('new0', 'newarr', 'as', 'new', 'castclass', 'unboxed'): return n.v[0] if k == 'new' else n.v
         if k == 'make': return n.v
+        if k == 'vec': return n.v[1]
         if k == 'typed': return n.v
         if k == 'part': return n.v[2]
         if k == 'box': return OBJECT
@@ -1054,6 +1069,7 @@ class Lift:
             r = self.fits(s, n.a, need) - (20 if s.returns == ('prim', 1) and id(n) not in self.alone else 0)
             if s.owner[0] == 'def' and (not self.w.sees(self.sig.owner[1], s.owner[1]) or self.w.p.full_name(s.owner[1]) == 'System.Runtime.CompilerServices.Unsafe'): r -= 40
             if not s.static: r += 3 * (s.name == self.sig.name) - 6 * ('.' in s.name[1:]) if s.owner[0] == 'def' or s.owner[0] == 'prim' else 0
+            if s.owner[0] == 'def' and s.name.startswith('op_') and any(x[2] == s.owner for x in self.w.layout(self.sig.owner)): r += 1  # of two that fit, the one this class works with
             if goals: r += 6 if s.returns in goals else -2 if self.w.primitive(s.returns) != self.w.primitive(goals[0]) else 0
             if r > score: best, score = s, r
         if best is None: return None
@@ -1413,7 +1429,7 @@ class Lift:
         if n.k != 'bin': return n
         a, b = n.a
         if n.v in ('<', '>', '<=', '>='):
-            x, y = member(a, 0x130), member(b, 0x130)
+            x, y = member(a, self.w.runtime['depth']), member(b, self.w.runtime['depth'])
             if x is None or y is None: return n
             op = n.v
             if x.k == 'class': x, y, op = y, x, {'<': '>', '>': '<', '<=': '>=', '>=': '<='}[op]

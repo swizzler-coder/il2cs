@@ -1,10 +1,31 @@
 """Turns compiler-shaped statements back into the way people write them. Every step keeps the order of side effects."""
+import struct
 from . import inlined
 from .flow import Var, clone, effects, everything, lists, nodes, reads
-from .lift import LEAVE, BOOL, Failure, bare, same
+from .lift import FLOAT, LEAVE, BOOL, Failure, bare, same, strip_numbers
 from .lower import Access, N
 from .world import Function
 
+RADIANS = 0.017453292
+
+
+def times(y, k):
+    """What is multiplied by that number."""
+    y = strip_numbers(y)
+    rows = [(strip_numbers(b), a) for a, b in (y.a, y.a[::-1])] if y.k in ('vec', 'bin') and y.v[0] == '*' and len(y.a) == 2 else ()
+    return next((a for b, a in rows if b.k == 'num' and abs(float(b.v) / k - 1) < 1e-7), None)
+
+
+def degrees(y):
+    """The same for an angle that was turned into radians; a fixed number has already been multiplied."""
+    y = strip_numbers(y)
+    if y.k != 'num' or isinstance(y.v, bool): return times(y, RADIANS)
+    def f(v): return struct.unpack('<f', struct.pack('<f', v))[0]
+    d = next((d for d in (round(float(y.v) / RADIANS, i) for i in range(6)) if f(f(d) * f(RADIANS)) == f(float(y.v))), None)
+    return None if d is None else N('num', [], d, 'float')
+
+
+VECTORS = ('UnityEngine.Vector2', 'UnityEngine.Vector3', 'UnityEngine.Vector4', 'UnityEngine.Color')
 PURE = ('num', 'null', 'text', 'class', 'typeref', 'zero')
 
 INVERSE = {'==': '!=', '!=': '==', '<': '>=', '>=': '<', '>': '<=', '<=': '>'}
@@ -209,11 +230,13 @@ class Tidy:
             lift.body = self.each(lift.body, self.shapes)
             lift.body = self.each(lift.body, self.fields)
             lift.body = self.each(lift.body, self.assembled)
+            lift.body = self.each(lift.body, self.filled)
             self.direct()
             lift.body = self.each(lift.body, self.collections)
             lift.body = self.each(lift.body, self.handles)
             self.remake()
             self.count()
+            self.angles()
             self.regroup()
             self.coalesce()
             if not self.changed: break
@@ -370,9 +393,9 @@ class Tidy:
             for u in uses: self.put(u, value, t)
             return True
         use = uses[0]
-        if value.k == 'zero' or value.k == 'make' and use.v.size != v.size: return False
+        if value.k == 'zero' or value.k in ('make', 'vec') and use.v.size != v.size: return False
         cells = {n.v.var for n in nodes(value) if n.k == 'cell'}
-        effect, heap = effects(value), any(n.k in ('load', 'statics') for n in nodes(value))
+        effect, heap = effects(value), self.unsettled(value)
         touched = self.touched(value)
         for j in range(i + 1, len(statements)):
             t = statements[j]
@@ -404,11 +427,18 @@ class Tidy:
         return False
 
     def constant(self, n):
-        """Reading .Length of a local array or a field of a local struct cannot be changed by a call."""
+        """Reading .Length of a local array, a field of a local struct or a readonly field cannot be changed by a call."""
         if n.k == 'statics': return True
+        x = bare(n.a[0]) if n.k == 'load' and not n.v[1] else n
+        if x.k == 'statics' and x.v[0] == 'def' and x.v != self.l.sig.owner and set(range(n.v[0], n.v[0] + n.v[2])) <= self.w.fixed(x.v): return True
         try: root, steps, _ = self.l.place(n)
         except Failure: return False
         return bool(steps) and steps[-1][0] == 'len' and len(steps) == 1 and hasattr(root, 'k') and root.k == 'cell'
+
+    def unsettled(self, n):
+        """Is there anything in it that code elsewhere may change?"""
+        if n.k in ('load', 'statics') and self.constant(n) and not (n.k == 'load' and any(self.unsettled(x) for x in n.a if bare(x).k != 'cell')): return False
+        return n.k in ('load', 'statics') or any(self.unsettled(x) for x in n.a)
 
     def touched(self, value):
         """Locals that evaluating this may change."""
@@ -598,6 +628,38 @@ class Tidy:
             elif x.k == 'statics' or x.k in ('call', 'icall', 'pcall', 'new'): return False
         return True
 
+    def beside(self, a, size, b):
+        """Are these two fields of the same object that do not overlap?"""
+        return a.k == b.k == 'load' and not a.v[1] and not b.v[1] and same(a.a[0], b.a[0]) and (a.v[0] + size <= b.v[0] or b.v[0] + b.v[2] <= a.v[0])
+
+    def filled(self, statements):
+        """An array that gets all its elements right after it was made: new T[] { a, b, c }."""
+        i = 0
+        while i < len(statements):
+            s, i = statements[i], i + 1
+            if s.k != 'set' or s.v == 'ref' or s.a[0].k != 'cell' or s.a[0].v.size != 8 or strip_numbers(s.a[1]).k != 'newarr': continue
+            new, v = strip_numbers(s.a[1]), s.a[0].v.var
+            count, t = strip_numbers(new.a[0]), new.v[1]
+            size = self.w.size(t) if self.w.is_value(t) else 8
+            if count.k != 'num' or len(new.a) != 1 or not 0 < int(count.v) <= len(statements) - i: continue
+            rows = statements[i:i + int(count.v)]
+            if not all(x.k == 'set' and x.v != 'ref' and x.a[0].k == 'load' and self.element(x.a[0], size) == n and bare(x.a[0].a[0]).k == 'cell' and bare(x.a[0].a[0]).v.var is v
+                       and not any(y.k == 'cell' and y.v.var is v for y in nodes(x.a[1])) for n, x in enumerate(rows)): continue
+            new.a += [N('typed', [x.a[1]], t, self.w.native.ctype(t).lstrip('=')) for x in rows]
+            del statements[i:i + len(rows)]
+            self.changed = True
+        return statements
+
+    def element(self, n, size):
+        """Which element of an array this is, when that is a fixed number."""
+        at, by = n.v[0] - 0x20, 0
+        if n.v[2] != size or len(n.a) > 2: return None
+        if len(n.a) == 2:
+            x = strip_numbers(n.a[1])
+            if x.k != 'num': return None
+            by = int(x.v) * n.v[1][0]
+        return (at + by) // size if not (at + by) % size else None
+
     def assembled(self, statements):
         """All the fields of a struct, set one after the other in any order and with other things in between, are one value."""
         for i, s in enumerate(statements):
@@ -637,8 +699,10 @@ class Tidy:
                 if any(n.k == 'cell' and n.v.var is v for y in list(values.values()) + list(place.a) for n in nodes(y)) or v in given: break
                 if local and place.v.var in cells or not local and not self.steady(t.a[1]): break
                 if len(self.sets.get(v, ())) == 1 and len(self.uses.get(v, ())) == 1: given[v] = t.a[1]
+            elif not local and self.beside(place, size, t.a[0]) and all(self.steady(y) for y in (t.a[1], *values.values())): continue
             else: break
-        if len(mine) < 2: return False
+        clear = local and getattr(place.v.var, 'zeroed', False) and place.v.var.size == size and len(self.sets.get(place.v.var, ())) == len(mine)  # what is not set stays zero
+        if len(mine) < (1 if clear and values else 2) or len(values) == 1 and (0, size) in values: return False
         def value(n):
             y = n
             while y.k in ('cast', 'typed'): y = y.a[0]
@@ -653,6 +717,7 @@ class Tidy:
                     x = build(r[2], at + r[0])
                     if x is None: return None
                     out.append(x)
+                elif clear: out.append(N('num', [], 0.0, 'float' if r[2] == FLOAT else 'double') if r[2] in (FLOAT, ('prim', 13)) else N('zero', [], width, self.w.native.ctype(r[2]).lstrip('=')))
                 else: return None
             return self.unmade(N('make', out, t, self.w.native.ctype(t).lstrip('=')))
         whole = build(owner, 0)
@@ -747,18 +812,65 @@ class Tidy:
             self.changed = True
             return x
         if n.k != 'make' or len(n.a) < 2 or not n.v or n.v[0] != 'def': return n
-        rows = self.w.layout(n.v)
-        if len(rows) != len(n.a): return n
-        items = [self.uncast(x, r[2]) for x, r in zip(n.a, rows)]
-        if any(x.k not in ('cell', 'load') for x in items): return n
-        places = [self.container(x) for x in items]
-        if not all(p and p[0] == n.v and p[1] == r[0] for p, r in zip(places, rows)): return n
-        home = self.base(items[0], places[0][1])
-        if not all(self.alike(home, self.base(x, p[1])) for x, p in zip(items, places)): return n
+        if len(self.w.layout(n.v)) != len(n.a): return n
+        r = self.vector(n.v, n.a)
+        if r is None: return n
         self.changed = True
-        r = self.lift_up(items[0], places[0][1], self.w.size(n.v), n.v, self.w.native.ctype(n.v).lstrip('='))
         for m in (self.l.memo, self.l.places, self.l.chosen): m.clear()
         return r
+
+    def vector(self, t, parts):
+        """What all the fields of a struct are taken from; for vectors also calculations: (a.x * k, a.y * k, a.z * k) is a * k."""
+        w, rows = self.w, self.w.layout(t)
+        items, c = [self.uncast(x, r[2]) for x, r in zip(parts, rows)], w.native.ctype(t).lstrip('=')
+        if all(x.k in ('cell', 'load') for x in items):
+            places = [self.container(x) for x in items]
+            if not all(p and p[0] == t and p[1] == r[0] for p, r in zip(places, rows)): return None
+            home = self.base(items[0], places[0][1])
+            if not all(self.alike(home, self.base(x, p[1])) for x, p in zip(items, places)): return None
+            return self.lift_up(items[0], places[0][1], w.size(t), t, c)
+        if t[0] != 'def' or w.p.full_name(t[1]) not in VECTORS or any(x.k != items[0].k or x.k not in ('bin', 'un') or x.v != items[0].v for x in items): return None
+        op, left = items[0].v, [x.a[0] for x in items]
+        if items[0].k == 'un':
+            a = self.vector(t, left) if op == '-' and self.operator(t, 'op_UnaryNegation', (t,)) else None
+            return a and N('vec', [a], ('-', t, 'v'), c)
+        if op not in '+-*/': return None
+        name, right = {'+': 'op_Addition', '-': 'op_Subtraction', '*': 'op_Multiply', '/': 'op_Division'}[op], [x.a[1] for x in items]
+        if op in '+-':
+            a = self.vector(t, left) if self.operator(t, name, (t, t)) else None
+            b = a and self.vector(t, right)
+            return b and N('vec', [a, b], (op, t, 'vv'), c)
+        def one(xs): return all(same(xs[0], x) for x in xs[1:]) and not effects(xs[0]) and (xs[0].k == 'num' or self.l.typ(xs[0]) == FLOAT)
+        after, before = self.operator(t, name, (t, FLOAT)), op == '*' and self.operator(t, name, (FLOAT, t))
+        if one(right) and (after or before):
+            a = self.vector(t, left)
+            if a: return N('vec', [a, right[0]], (op, t, 'vs'), c) if after else N('vec', [right[0], a], (op, t, 'sv'), c)
+        if op == '*' and one(left) and (after or before):
+            b = self.vector(t, right)
+            if b: return N('vec', [left[0], b], (op, t, 'sv'), c) if before else N('vec', [b, left[0]], (op, t, 'vs'), c)
+        return None
+
+    def angles(self):
+        """Compilers turn degrees into radians long before they are used: a local that only says how something is turned keeps the degrees."""
+        used = {id(n.a[0]) for s in everything(self.l.body) for x in s.a for n in nodes(x) if n.k == 'call' and n.a and n.v.name.endswith('Internal_FromEulerRad')}
+        for v, rows in list(self.sets.items()) if used else ():
+            uses, x = self.uses.get(v, ()), rows[0].a[1]
+            if len(rows) != 1 or not uses or any(id(u) not in used or u.v.size != v.size for u in uses) or rows[0].v == 'ref' or rows[0].a[0].v.size != v.size: continue
+            if x.k == 'vec': t, y = x.v[1], times(x, RADIANS)
+            elif x.k == 'make':
+                t, parts = x.v, [degrees(y) for y in x.a]
+                y = None if any(p is None for p in parts) else N('make', parts, t, x.c)
+            else: continue
+            if y is None or not self.operator(t, 'op_Multiply', (t, FLOAT)): continue
+            rows[0].a[1], self.changed = y, True
+            for u in uses:
+                inner = clone(u)
+                u.k, u.a, u.v = 'vec', [inner, N('num', [], RADIANS, 'float')], ('*', t, 'vs')
+
+    def operator(self, t, name, kinds):
+        """Does the class have this operator? What no code of the game used is not there any more."""
+        d, m = self.w.m.types[t[1]], self.w.m
+        return any(m.string(m.methods[i].name) == name and tuple(p[0] for p in self.l.names.signature(i, t[2]).params) == kinds for i in range(d.methodStart, d.methodStart + d.methodCount))
 
     def uncast(self, x, t):
         """A place without the casts around it that change nothing."""

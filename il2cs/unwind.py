@@ -1,4 +1,5 @@
 """Reads MSVC exception tables (the compressed format of __CxxFrameHandler4 and the older one)."""
+import re
 import struct
 
 
@@ -58,6 +59,17 @@ def compact(binary, start, rva):
     return out
 
 
+def continued(binary, handler):
+    """Where the function goes on after a catch block: the block returns that address."""
+    o = binary.at(handler)
+    if o is None: return []
+    code, out = binary.data[o:o + (binary.functions.get(handler - binary.base) or 0x80)], []
+    for x in re.finditer(rb'\x48\x8D\x05(....)(?:\x48\x83\xC4.|\x48\x81\xC4....|\x41?[\x58-\x5F]|\x48\x8B\x5C\x24.)*(?:\xC3|\xEB)', code, re.S):
+        to = handler + x.start() + 7 + struct.unpack('<i', x[1])[0]
+        if to not in out: out.append(to)
+    return out
+
+
 def classic(binary, start, rva):
     """The same from __CxxFrameHandler3 tables."""
     base, d = binary.base, binary.data
@@ -72,8 +84,8 @@ def classic(binary, start, rva):
         low, high, top, n, at = struct.unpack_from('<iiiii', d, binary.at(base + tryMap) + 20 * k)
         rows = []
         for j in range(n):
-            handler = struct.unpack_from('<iiiii', d, binary.at(base + at) + 20 * j)[3]
-            rows.append((base + handler, []))
+            handler = base + struct.unpack_from('<iiiii', d, binary.at(base + at) + 20 * j)[3]
+            rows.append((handler, continued(binary, handler)))
         out['try'].append((low, high, top, rows))
     for k in range(ips):
         ip, state = struct.unpack_from('<ii', d, binary.at(base + ipMap) + 8 * k)

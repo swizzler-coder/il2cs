@@ -76,6 +76,7 @@ class Lower:
                     r = self.w.functions[n].returns
                     return r + '*' if self.big(r) else r
                 if n in self.w.helpers: return self.w.helpers[n]
+                if n.startswith('il2cpp_to_'): return n[10:]
                 m = re.match(r'(SUB|CONCAT|ZEXT|SEXT)(\d)(\d)$|CONCAT(\d+)$|(SUB|ZEXT|SEXT)(\d{3,4})$', n)
                 if m and m[1]: return {4: 'undefined4', 8: 'undefined8', 1: 'undefined1', 2: 'undefined2'}.get(int(m[2]) + int(m[3]) if m[1] == 'CONCAT' else int(m[3]), 'undefined8')
                 if n in ('ABS', 'SQRT', 'FLOOR', 'CEIL', 'ROUND', 'TRUNC'): return self.ctype(e[2][0])

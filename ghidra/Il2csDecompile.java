@@ -221,11 +221,12 @@ public class Il2csDecompile extends GhidraScript {
 	}
 
 	/** Signature of a virtual method, taken from the type of the object and the slot. */
+	private int vtable = 0x138;
 	private String[] method(Varnode v, int slot) {
 		for (int i = 0; i < 4 && v != null; i++) {
 			DataType t = v.getHigh() == null ? null : v.getHigh().getDataType();
 			if (t instanceof Pointer p && p.getDataType() instanceof Structure s && s.getNumDefinedComponents() > 0 && s.getDefinedComponents()[0].getDataType() instanceof Pointer k && k.getDataType() instanceof Structure c) {
-				DataTypeComponent x = c.getComponentContaining(0x138 + 16 * slot);
+				DataTypeComponent x = c.getComponentContaining(vtable + 16 * slot);
 				if (x != null && x.getDataType().getName().startsWith("VirtualInvoke_")) return x.getDataType().getName().substring(14).replace("voidp", "void*").split("_");
 			}
 			if (v.getDef() == null || v.getDef().getOpcode() != PcodeOp.CAST && v.getDef().getOpcode() != PcodeOp.COPY) return null;
@@ -741,6 +742,7 @@ public class Il2csDecompile extends GhidraScript {
 	@Override
 	public void run() throws Exception {
 		String[] args = getScriptArgs();
+		if (Files.exists(Paths.get(args[0], "layout.tsv"))) for (String row : Files.readAllLines(Paths.get(args[0], "layout.tsv"))) if (row.startsWith("vtable\t")) vtable = Integer.parseInt(row.substring(7), 16);
 		int threads = Integer.parseInt(args[2]);
 		String filter = args.length > 3 ? args[3] : null;
 		ConcurrentLinkedQueue<String[]> work = new ConcurrentLinkedQueue<>();

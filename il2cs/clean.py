@@ -1,5 +1,6 @@
 """Removes what IL2CPP adds around the original logic: lazy metadata setup, class initialisation, GC barriers, null and bounds checks."""
 import re
+from .layout import DEFAULT
 from .lower import Unsupported
 
 RAISE = {'il2cpp_raise_NullReferenceException': 'null', 'il2cpp_raise_IndexOutOfRangeException': 'index'}
@@ -11,7 +12,8 @@ def called(e):
     return e[1][1] if e and e[0] == 'call' and e[1][0] == 'id' else None
 
 
-DROPPED = ('il2cpp_init_metadata', 'il2cpp_write_barrier', 'il2cpp_class_init', 'il2cpp_class_setup', 'il2cpp_method_setup')
+DROPPED = ('il2cpp_init_metadata', 'il2cpp_write_barrier', 'il2cpp_class_init', 'il2cpp_class_setup', 'il2cpp_method_setup',
+           'il2cpp_null_check', 'il2cpp_array_check', 'il2cpp_memory_barrier')
 
 
 def strip_cast(e):
@@ -38,6 +40,22 @@ def rewrite(node, f):
     if isinstance(node, tuple): return f(tuple(rewrite(x, f) for x in node))
     if isinstance(node, list): return [rewrite(x, f) for x in node]
     return node
+
+
+def thrown(statements):
+    """Older versions make the exception of a failing check themselves: 'x = new_IndexOutOfRange(); raise(x)'."""
+    out = []
+    for s in statements:
+        if s[0] != 'expr': s = tuple(thrown(x) if isinstance(x, list) else x for x in s)
+        elif (called(s[1]) or '').startswith('il2cpp_raise_exception') and s[1][2]:
+            x, before = strip_cast(s[1][2][0]), out[-1][1] if out and out[-1][0] == 'expr' else ('',)
+            kept = before[0] == 'assign' and before[1] == '=' and before[2] == x
+            made = re.fullmatch(r'il2cpp_new_(\w+?Exception)(__\d+)?', (called(strip_cast(before[3])) if kept else called(x)) or '')
+            if made and made[1] != 'ArrayTypeMismatchException':
+                if kept: out.pop()
+                s = ('expr', ('call', ('id', 'il2cpp_raise_' + made[1]), []))
+        out.append(s)
+    return out
 
 
 def rounding(statements):
@@ -119,8 +137,8 @@ def constant(e):
 
 
 class Cleaner:
-    def __init__(self, generic=None):
-        self.lookups = {}
+    def __init__(self, generic=None, layout=DEFAULT):
+        self.lookups, self.count = {}, '0x%x' % layout['offsets']  # where a class keeps the number of its interfaces
         self.generic = generic  # names the entries of the run-time tables of shared generic code
 
     def table(self, e):
@@ -376,7 +394,7 @@ class Cleaner:
             """Generic methods of interfaces are called as f(method, object, arguments)."""
             if t[0] == 'assign' and t[1] == '=' and t[2][0] == 'id' and t[2][1].endswith('_Method'): return ('num', '0')  # a register that was kept equal to it
             return ('call', t[1], t[2][1:] + [t[2][0]]) if t[0] == 'call' and t[1][0] == 'id' and len(t[2]) > 1 and strip_cast(t[2][0]) == ('id', t[1][1] + '_Method') else t
-        body = rounding(rewrite(self.guards(body), turned))
+        body = rounding(rewrite(self.guards(thrown(body)), turned))
         if self.generic:
             homes = [x for x in walk(body) if x[0] == 'assign' and strip_cast(x[3]) == ('id', 'method')]
             for x in homes:  # the method itself is sometimes kept on the stack
@@ -476,6 +494,8 @@ class Cleaner:
                     continue
                 if name.startswith('il2cpp_isinst') and e[0] == 'assign' and not type_global(e[3][2][1]): continue  # part of an array store check
                 if name in RAISE: out.append(('raise', RAISE[name])); continue
+                if name.startswith('il2cpp_array_set') and e[0] == 'call':
+                    out.append(('expr', ('assign', '=', ('index', ('arrow', strip_cast(e[2][0]), 'm_Items'), e[2][1]), e[2][2]))); continue
             elif k == 'block':
                 out += self.simplify(s[1]); continue
             elif k == 'if':
@@ -504,7 +524,7 @@ class Cleaner:
             e = s[1] if s[0] == 'expr' else None
             earlier = dict(now)
             if e and e[0] == 'assign' and (called(strip_cast(e[3])) or '').startswith('il2cpp_interface_lookup'):
-                if out and out[-1][0] == 'if' and any(x in (('num', '0x12e'),) or x[0] in ('dot', 'arrow') and x[2] == 'field_0x12e' for x in walk(out[-1][1])): out.pop()
+                if out and out[-1][0] == 'if' and any(x == ('num', self.count) or x[0] in ('dot', 'arrow') and x[2] == 'field_' + self.count for x in walk(out[-1][1])): out.pop()
                 now[e[2]] = args = strip_cast(e[3])[2]
                 kind, item = strip_cast(args[1]) if len(args) > 1 else ('',), strip_cast(args[0])
                 if kind[0] == 'arrow' and kind[2] == 'klass' and kind[1][0] == 'id' and kind[1][1].endswith('_Method'): now[e[2]] = [args[0], ('generic', kind[1]), args[2]]  # a generic method of an interface

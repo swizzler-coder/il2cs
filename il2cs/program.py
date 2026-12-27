@@ -3,6 +3,7 @@ import re
 import struct
 from collections import namedtuple
 from .blob import Blob
+from .layout import detect
 from .metadata import Metadata
 from .pe import PE
 
@@ -25,7 +26,7 @@ Type = namedtuple('Type', 'kind data attrs byref')
 class Program:
     def __init__(self, binary, metadata):
         self.meta, self.bin = Metadata(metadata), PE(binary)
-        self._names, self._types = {}, {}
+        self._names, self._types, self._layout = {}, {}, None
         self.old = self.meta.version < 24.2  # everything in one big table, before each assembly got its own
         self.byref_bit = 0x40 if self.meta.version < 27.2 else 0x20
         self._find_metadata_registration()
@@ -51,6 +52,12 @@ class Program:
                     self.usage_table = b.array(r[15], r[14]) if self.meta.version < 27 else ()
                     return
         raise ValueError('metadata registration not found; the binary may be packed or protected')
+
+    @property
+    def layout(self):
+        """Offsets inside the runtime's class object."""
+        if self._layout is None: self._layout = detect(self.bin)
+        return self._layout
 
     def _find_code_registration(self):
         """Up to Unity 2018 there is one list with the code of all methods."""

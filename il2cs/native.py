@@ -19,7 +19,7 @@ RUNTIME = {'modf': bytes.fromhex('48b9ffffffffffffff7f0f57d2f20f10d00f28d866490f
 SIZE = {1: 0, 2: 1, 3: 2, 4: 1, 5: 1, 6: 2, 7: 2, 8: 4, 9: 4, 10: 8, 11: 8, 12: 4, 13: 8, 24: 8, 25: 8}
 PRIM = {1: 'void', 2: 'bool', 3: 'wchar16', 4: 'sbyte', 5: 'byte', 6: 'short', 7: 'ushort', 8: 'int', 9: 'uint', 10: 'longlong',
         11: 'ulonglong', 12: 'float', 13: 'double', 24: 'longlong', 25: 'ulonglong'}
-STATIC_FIELDS, VTABLE = 0xB8, {31: 0x138, 29: 0x138, 24: 0x130}
+STATIC_FIELDS = 0xB8
 
 
 class Native:
@@ -194,7 +194,9 @@ class Native:
             args.append((self.ctype(owner).lstrip('=').rstrip('*') + '*' if self.is_value(owner) else self.ctype(owner), '__this'))
         for i in range(x.paramCount):
             row = self.m.parameters[x.paramStart + i]
-            args.append((self.ctype(self.bind(self.p.type(row.type), cls, own)), re.sub(r'\W', '_', self.m.string(row.name)) or 'p%d' % i))
+            name = re.sub(r'\W', '_', self.m.string(row.name)) or 'p%d' % i
+            while name in ('method', '__this', '__return_storage_ptr__') or any(name == n for _, n in args): name += '_'
+            args.append((self.ctype(self.bind(self.p.type(row.type), cls, own)), name))
         args.append(('MethodInfo*', 'method'))
         return ret, args
 
@@ -279,16 +281,19 @@ class Native:
     def name_helpers(self, stops, addresses):
         """Finds the runtime functions that generated code relies on: {address: (name, return type, arguments)}."""
         counts, found, b = dict(self.call_counts), {}, self.p.bin
+        if self.p.old:
+            for t, n in self.method_init(addresses).items(): found[t] = ('init_metadata', 'void', ['uint index']); counts.pop(t, None)
         for t, n in self.metadata_init(addresses).items():  # named separately
             if n > 0.8 * counts.get(t, 0): counts.pop(t, None)
         import struct
         named, exports = {}, b.exports()
         places = sorted(a for name, a in exports.items() if name.startswith(('il2cpp_', 'mono_')))
         runtime = (places[len(places) // 10] - 0x8000, places[len(places) * 9 // 10] + 0x60000) if places else (0, 0)  # exports folded elsewhere are outliers
-        if any(x[0] == 'il2cpp' for x in b.sections):  # generated code has its own section, so the runtime ends where the first one does
+        separate = any(x[0] == 'il2cpp' for x in b.sections)
+        if separate:  # generated code has its own section, so the runtime ends where the first one does
             for _, va, n, _, _, _ in b.sections:
                 if b.base + va <= places[len(places) // 2] < b.base + va + n: runtime = (runtime[0], b.base + va + n)
-        self.runtime = runtime
+        self.runtime, wide = runtime, (b.base if separate else runtime[0], runtime[1])  # small helpers can stand far in front of the rest
         for name, a in exports.items():
             for t in [a] + (self.targets(a, 0x20)[0][:1]): named.setdefault(t, set()).add(name)
         exported = {'il2cpp_object_new': ('object_new', 'Object*', ['Il2CppClass* klass']),
@@ -310,8 +315,14 @@ class Native:
             code = b.data[q:q + min(length, 0x90)]
             if length <= 0x90 and b'\xFF\x7F\x00\x00' in code and any(x + b'\x12' in code for x in (b'\xE8', b'\xE9', b'\xEA', b'\xEB')):
                 found[t] = ('write_barrier', 'void', ['void* field', 'void* value']); continue
-            if size > 0x60 or not runtime[0] <= t <= runtime[1]: continue
+            if size > 0x70 or not wide[0] <= t <= wide[1]: continue
             whole = b.data[o:o + size]
+            if re.match(rb'\x48\x83\xEC\x28\x48\x8B\xC2\x48\x85\xD2\x74', whole): found[t] = ('array_check', 'void', ['void* array', 'void* value']); continue
+            if re.match(rb'\x48\x83\xEC\x28\x48\x85\xC9\x74.\x48\x83\xC4\x28\xC3', whole, re.S): found[t] = ('null_check', 'void', ['void* value', 'void* trace']); continue
+            if re.match(rb'\x48\x83\xEC\x28\x3B\x51\x18\x73.\x4C\x89\x44\xD1\x20', whole, re.S): found[t] = ('array_set', 'void', ['void* array', 'uint index', 'void* value']); continue
+            if whole.startswith(b'\xF0\x83\x0C\x24\x00\xC3'): found[t] = ('memory_barrier', 'void', []); continue
+            if self.p.layout['flags'] and re.match(rb'(?:\x40?\x53)\x48\x83\xEC.(?:\x48\xC7\x44\x24.\xFE\xFF\xFF\xFF)?\x48\x8B\xD9\xF6\x81' + re.escape(struct.pack('<I', self.p.layout['flags'] - 1)), whole, re.S): found[t] = ('class_setup', 'void', ['Il2CppClass* klass']); continue
+            if size > 0x60 and not self.p.old or not runtime[0] <= t <= runtime[1] and not self.p.old: continue
             returns = any(whole[k] == 0xC3 and (0x58 <= whole[k - 1] <= 0x5F or whole[k - 4:k - 1] == b'\x48\x83\xC4') for k in range(4, size))
             if b.functions.get(t - b.base) and not returns and whole[-1] == 0xCC and whole[-6] == 0xE8: stops.add(t)
             seen, layer = {t}, [t]
@@ -336,6 +347,12 @@ class Native:
         for t, n in sorted(casts.items(), key=lambda x: -x[1]):
             if t not in found and t not in stops and runtime[0] <= t <= runtime[1] and n >= 10:
                 found[t] = ('isinst', 'void*', ['void* value', 'Il2CppClass* klass']); break
+        for _ in range(2):  # functions that only pass on to another one
+            for t in counts:
+                if t in found or not b.at(t): continue
+                code = b.data[b.at(t):b.at(t) + 16]
+                to = t + 5 + struct.unpack_from('<i', code, 1)[0] if code[0] == 0xE9 else t + 9 + struct.unpack_from('<i', code, 5)[0] if code[:5] == b'\x48\x83\xEC\x28\xE8' and code[9] == 0xCC else None
+                if to in found and wide[0] <= t <= wide[1]: found[t] = found[to]
         left = [t for t in stops if t not in found and runtime[0] <= t <= runtime[1]]
         if left:  # the only one that is handed an exception object
             with_argument = [t for t in left if b.functions.get(t - b.base, 0) > 0x10]
@@ -353,7 +370,7 @@ class Native:
             if t in found or not b.at(t): continue
             o = b.at(t)
             code = b.data[o:o + 0x30]
-            name = next((k for k, v in RUNTIME.items() if code.startswith(v) or code[0x20:].startswith(v[:16])), None)
+            name = next((k for k, v in RUNTIME.items() if code.startswith(v) or code[0x20:].startswith(v[:16])), None) if runtime[0] <= t <= runtime[1] or not separate else None
             if code[:2] == b'\x83\x3D' and code[7:9] == b'\x0F\x8D':  # floor and ceil pick a single rounding instruction when the processor has it
                 q = b.at(t + 13 + struct.unpack_from('<i', code, 9)[0])
                 fast = b.data[q:q + 6] if q else b''
@@ -399,9 +416,9 @@ class Native:
             if t in found: continue
             o = b.at(t)
             code = b.data[o:o + b.functions.get(t - b.base, 0x40)]
-            if b'\xB0\x00\x00\x00' in code and b'\x2E\x01\x00\x00' in code and len(code) < 0x120: found[t] = ('interface_invoke', 'ulonglong', ['ulonglong a', 'ulonglong b', 'ulonglong c', 'ulonglong d'])
-            elif len(code) <= 0x90 and re.search(rb'\x0F\xB7', code) and re.search(rb'\x48?\xFF[\xA0-\xA7\x90-\x97].?' + struct.pack('<I', VTABLE.get(self.p.meta.version, 0x138)), code, re.S) \
-                    and struct.pack('<I', VTABLE.get(self.p.meta.version, 0x138) + 8) in code: found[t] = ('virtual_invoke', 'ulonglong', ['ulonglong a', 'ulonglong b', 'ulonglong c', 'ulonglong d'])
+            if b'\xB0\x00\x00\x00' in code and struct.pack('<I', self.p.layout['offsets']) in code and len(code) < 0x120: found[t] = ('interface_invoke', 'ulonglong', ['ulonglong a', 'ulonglong b', 'ulonglong c', 'ulonglong d'])
+            elif len(code) <= 0x90 and re.search(rb'\x0F\xB7', code) and re.search(rb'\x48?\xFF[\xA0-\xA7\x90-\x97].?' + re.escape(struct.pack('<I', self.p.layout['vtable'])), code, re.S) \
+                    and struct.pack('<I', self.p.layout['vtable'] + 8) in code: found[t] = ('virtual_invoke', 'ulonglong', ['ulonglong a', 'ulonglong b', 'ulonglong c', 'ulonglong d'])
         for t in [t for t, v in found.items() if v[0] == 'interface_invoke']:
             for x in self.targets(t)[0]:
                 if x in counts and x not in found and runtime[0] <= x <= runtime[1]: found[x] = ('interface_lookup', 'void*', ['Object* value', 'Il2CppClass* klass', 'uint slot'])
@@ -576,6 +593,16 @@ class Native:
                 i = code.find(b'\x48\x8D\x0D', i + 1)
         return out
 
+    def method_init(self, addresses):
+        """{target: calls} of the function that prepares all the globals of a method, by the number of the method."""
+        b, out = self.p.bin, {}
+        for a in addresses:
+            o = b.at(a)
+            for m in re.finditer(rb'(?:\x8B\x0D|\xB9)....\xE8(....)\xC6\x05....\x01', b.data[o:o + self.extent(a)], re.S):
+                t = a + m.end(1) + struct.unpack('<i', m[1])[0]
+                out[t] = out.get(t, 0) + 1
+        return {t: n for t, n in out.items() if n >= 5}
+
     def calls(self, addresses):
         """Targets called from the given functions, and those that never return (always followed by int3)."""
         import struct
@@ -639,6 +666,9 @@ class Native:
             k = 1 if x[1] else 2
             c = 3 if x[3] else 4
             return wide(x.start(k), 1 if k == 1 else 4), wide(x.start(c), 1 if c == 3 else 4)
+        x = re.search(rb'\x48\x8B\x03\x48\x89(?:\x45(.)|\x85(....))\x48\x8B\x10', code, re.S)  # Unity 2018: kept first, then its class is tested
+        frame = re.search(rb'\x48\x8D(?:\x6A(.)|\xAA(....))', code, re.S)
+        if x and frame: return (wide(x.start(1), 1) if x[1] else wide(x.start(2), 4)) + (wide(frame.start(1), 1) if frame[1] else wide(frame.start(2), 4)), -1
         end = code.find(b'\xC3') + 1
         if end and b'\xE8' not in code[:end]:
             x = re.search(rb'\x48\x89(?:[\x45\x4D\x55](.)|[\x85\x8D\x95](....))', code[:end], re.S)
@@ -685,9 +715,11 @@ class Native:
             stops |= {t for t in stop if t not in before or t in extra}
             known = dict(named)
             named = {**self.name_helpers(stops, code), **known}
-        votes = {a: n for a, n in self.metadata_init(code).items() if a not in named}
+        votes = {a: n for a, n in self.metadata_init(code).items() if a not in named} if not p.old else {}
         for a, n in votes.items():
             if n > 0.8 * called[a] and n >= 5: named[a] = ('init_metadata', 'void*', ['void* global'])
+        with open(os.path.join(folder, 'layout.tsv'), 'w', newline='\n') as f:
+            for k, v in p.layout.items(): f.write('%s\t%X\n' % (k, v))
         with open(os.path.join(folder, 'noreturn.tsv'), 'w', newline='\n') as f:
             for a in sorted(stops): f.write('%X\n' % a)
         copies = self.twins(functions, named)
@@ -803,7 +835,7 @@ class Native:
                         if not inner and names_ == ['finally']: names_ = []  # nothing in it can fail
                         f.write('%X\t%X\t%s\t%s\t%d-%d\t%s\t%d,%d\n' % ((a, handler, ','.join('%X' % t for t in to), ';'.join(names_), low, high, ' '.join('%X-%X' % r for r in inner)) + self.caught(handler)))
         with open(os.path.join(folder, 'types.tsv'), 'w', encoding='utf-8', newline='\n') as f:
-            vt, names = VTABLE.get(p.meta.version, 0x138), {}
+            vt, names = p.layout['vtable'], {}
             while self.queue:
                 r = self.queue.pop()
                 name = self.names[r]; names[name] = self.tree(r)

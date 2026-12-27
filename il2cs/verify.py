@@ -56,10 +56,14 @@ class Data:
     """What memory holds before anybody writes to it."""
     def __init__(self, world, seed):
         self.w, self.r, self.memory, self.objects, self.tags, self.length, self.kind, self.unit = world, random.Random(seed), {}, 0, {}, {}, {}, {}
+        self.still = set()  # structs that were handed over by value: nobody else knows them
+        self.fixed = set()  # what never changes: readonly static fields
         self.seed, self.guess = seed, True  # do calls change what an unclear argument points at?
 
     def tag(self, key):
-        if key not in self.tags: self.tags[key] = TAG + (len(self.tags) + 1) * STEP
+        if key not in self.tags:
+            self.tags[key] = a = TAG + (len(self.tags) + 1) * STEP
+            if isinstance(key, tuple) and key[0] == 'statics' and key[1][0] == 'def': self.fixed.update(a + i for i in self.w.fixed(key[1]))
         return self.tags[key]
 
     def names(self, key):
@@ -109,7 +113,7 @@ class Data:
     def put(self, key, version, size, value):
         for i in range(size): self.memory.setdefault((key + i, version), value >> 8 * i & 255)
 
-    def stable(self, a): return a >= KLASS or HEAP <= a < FRAME and a % STEP < 16
+    def stable(self, a): return a >= KLASS or a in self.fixed or HEAP <= a < FRAME and (a % STEP < 16 or a - a % STEP in self.still)
 
     def byte(self, a, version, size, kind, at):
         """One byte of a value of this size and kind that starts at 'at'."""
@@ -165,7 +169,7 @@ class Run:
     def forget(self):
         """The code that was called may have changed everything."""
         self.version += 1
-        self.memory = {a: b for a, b in self.memory.items() if self.local(a)}
+        self.memory = {a: b for a, b in self.memory.items() if self.local(a) or a - a % STEP in self.data.still}
         self.writes = {}
         self.fresh = set()
 
@@ -394,6 +398,13 @@ class Machine:
                 bits |= (v[0] & mask(self.width(kind))) << 8 * row[0]
                 undefined |= (v[1] & mask(self.width(kind))) << 8 * row[0]
             return bits, undefined
+        if k == 'vec':
+            op, t, how = n.v
+            given, bits, undefined = [self.value(x) if h == 'v' else self.as_kind(x, 'f4') for x, h in zip(n.a, how)], 0, 0
+            for row in self.w.layout(t):
+                x, u = self.component(op, [(v[0] >> 8 * row[0] & mask(4), v[1] >> 8 * row[0] & mask(4)) if h == 'v' else v for v, h in zip(given, how)])
+                bits, undefined = bits | (x & mask(4)) << 8 * row[0], undefined | (u & mask(4)) << 8 * row[0]
+            return bits, undefined
         if k == 'box':
             t = n.v
             kind = self.kind_of(t) if t else self.kind(n.a[0])
@@ -501,6 +512,10 @@ class Machine:
         size = max(SIZE[ka], SIZE[kb], 4)
         return ('u' if any(SIZE[k] == size and k[0] in 'up' for k in (ka, kb)) else 'i') + str(size)
 
+    def component(self, op, given):
+        if len(given) == 1: return given[0][0] ^ 0x80000000, given[0][1]
+        return self.binary(N('bin', [N('kept', [], (v, 'f4')) for v in given], op, 'float'), 'f4')
+
     def binary(self, n, want=None):
         op = n.v
         if op in ('&&', '||'):
@@ -555,11 +570,18 @@ class Machine:
         rows = [self.as_kind(x, k) for x in n.a]
         if any(v[1] & mask(SIZE[k]) for v in rows): return 0, mask(SIZE[k])
         if n.v == 'ABS': return rows[0][0] & (mask(SIZE[k]) >> 1) if k[0] == 'f' else encode(abs(decode(rows[0][0], k)), k), 0
-        name = re.sub(r'^.*(Math|math|Mathf)_', '', n.v).lower()
+        name = re.sub(r'^.*(Math|math|Mathf)_', '', n.v).lower().rstrip('f')
+        name = {'ceiling': 'ceil', 'truncate': 'trunc', 'ceiltoint': 'ceil', 'floortoint': 'floor', 'roundtoint': 'round'}.get(name, name)
+        if name in ('floor', 'ceil', 'trunc') and k[0] == 'f':
+            x = decode(rows[0][0], k)
+            return encode(x if x != x or abs(x) >= 2.0 ** 52 else float(getattr(math, name)(x)), k), 0
+        if name == 'fmod' and k[0] == 'f':
+            x, y = decode(rows[0][0], k), decode(rows[1][0], k)
+            return encode(math.fmod(x, y) if y and x == x and abs(x) != math.inf else math.nan, k), 0
         if name == 'sqrt' and k[0] == 'f':
             x = decode(rows[0][0], k)
             return encode(math.sqrt(x) if x >= 0 else math.nan, k), 0
-        x = random.Random(repr((name, [v[0] & mask(SIZE[k]) for v in rows])))
+        x = random.Random(repr((name, [decode(v[0], k) for v in rows])))
         return encode(x.uniform(-9, 9) if k[0] == 'f' else x.randrange(9), k), 0
 
     # ---- calls ----------------------------------------------------------------------------------
@@ -658,7 +680,7 @@ class Machine:
         rows = []
         for item in fn.items[:40]:
             s = self.names.signature(*item)
-            rows.append({i for i, p in enumerate(([(0, 'ref' if self.w.is_value(s.owner) else '')] if not s.static else []) + list(s.params)) if p[1]})
+            rows.append({i for i, p in enumerate(([(0, 'ref' if self.w.is_value(s.owner) and not self.w.primitive(s.owner) else '')] if not s.static else []) + list(s.params)) if p[1]})
         return rows[0] if all(r == rows[0] for r in rows) else None
 
     def returned(self, x, slot):
@@ -744,7 +766,7 @@ class Machine:
             seen = t
             if mode and content and not local and i == 0 and not sig.static and run.local(v[0]): mode = ''  # C# calls the method on a copy
             if mode and local:
-                if not run.local(v[0]): raise Differs('argument %d of %s is not a local' % (i, sig.name))
+                if not run.local(v[0]) and (i or sig.static): raise Differs('argument %d of %s is not a local' % (i, sig.name))  # a method that is called on a struct where it stands, and not on a copy, sees the same
                 size, seen = min(size, inside), t[1] if t[0] == 'ptr' else t
                 x, y = content, self.content(v[0], size)
                 if mode == 'out' or not i and sig.name == '.ctor' or run.memory.get(v[0]) is None: continue  # an 'out' argument
@@ -1065,7 +1087,9 @@ def original(world, data, lift, fails=None):
         elif c.endswith('*'):
             v = data.object() if t[1] == 'this' or t[2] or t[0] and world.is_value(t[0]) else data.number('p')
             if t[0] and (t[2] not in ('', 'this') or world.is_value(t[0])): v += 0x100  # not the start of an object
-            if t[0] and world.is_value(t[0]) and t[0][0] != 'ptr' and not t[2]: private.append(v)
+            if t[0] and world.is_value(t[0]) and t[0][0] != 'ptr' and not t[2]:
+                private.append(v)
+                data.still.add(v - v % STEP)
         else: v = data.value(kind)
         values[n] = v, 0
         a = run.room()
