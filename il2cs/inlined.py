@@ -176,15 +176,29 @@ class Match:
         return a == b or hasattr(a, 'index') and hasattr(b, 'index') and a.index == b.index
 
 
+def whole(all_, ctor, args, this):
+    """The statements of a constructor and of all it calls for its base classes."""
+    out = []
+    for s in ctor.statements(args, this):
+        if s.k != 'chain': out.append(s); continue
+        if s.v.owner == VOID: continue
+        c = all_.get(s.v.index)
+        if c is None: raise Failure('constructor of a base class is not known')
+        out += whole(all_, c, s.a[1:], s.a[0])
+    return out
+
+
 def objects(tidy, statements):
-    """Puts 'new T(…)' where an allocation is followed by the statements of a constructor of T."""
+    """Puts 'new T(…)' where an allocation is followed by the statements of a constructor of T. An object made inside
+    another constructor has to be recognised first, so this starts at the end; the outer one gets its turn in the next pass."""
     all_, l = tidy.w.constructors, tidy.l
-    for s in statements:
+    for s in reversed(statements):
         if lists(s): s.v = tuple(objects(tidy, x) for x in s.v) if isinstance(s.v, tuple) else objects(tidy, s.v)
-    i = 0
-    while i < len(statements):
-        s = statements[i]
-        i += 1
+    done = set()  # locals that hold an object recognised in this pass
+    i = len(statements)
+    while i:
+        s = statements[i - 1]
+        at_, i = i, i - 1
         n = bare(s.a[1]) if s.k == 'set' else None
         if n is None or n.k != 'new0' or n.v[0] != 'def' or all_ is None: continue
         t, place = n.v, s.a[0]
@@ -195,6 +209,11 @@ def objects(tidy, statements):
             v = place.v.var
             this = lambda x: x.k == 'cell' and x.v.var is v and x.v.size == v.size
         else: this = lambda x: x.k == place.k and same(x, place)
+        i = at_
+        if any(touches(y, this) and any(x.k == 'cell' and x.v.var in done for z in y.a for x in nodes(z)) for y in statements[i:]):
+            tidy.changed = True
+            i -= 1
+            continue
         best = None
         for k in known:
             c = all_.get(k)
@@ -212,17 +231,20 @@ def objects(tidy, statements):
             if not any(x.k == 'cell' and x.v.var in written for y in moved for z in y.a for x in nodes(z)):
                 statements[i - 1:last + 1] = [*stay, N('set', [place, value], s.v, s.c), *moved]
                 tidy.changed = True
+                if place.k == 'cell': done.add(place.v.var)
+                i -= 1
                 continue
         empty = [k for k in rows if not tidy.w.m.methods[k].paramCount]
-        if empty and not calls and (all_.get(empty[0]) is None and len(known) < len(rows) or all_.idle(empty[0])): continue  # 'new T()' does the same
-        if not known and empty and not calls: continue
+        if empty and not calls and (all_.get(empty[0]) is None and len(known) < len(rows) or all_.idle(empty[0])): i -= 1; continue  # 'new T()' does the same
+        if not known and empty and not calls: i -= 1; continue
         for y in calls:
             sig, args = l.target(y.a[0])
             c = all_.get(sig.index) if sig.owner != VOID else None
             if sig.owner != VOID and c is None: raise Failure('object used before its constructor')
             at = next(j for j, z in enumerate(statements) if z is y)
-            statements[at:at + 1] = [z for z in c.statements(args[1:], args[0]) if z.k != 'chain'] if c else []
+            statements[at:at + 1] = whole(all_, c, args[1:], args[0]) if c else []
         n.k = 'bare'  # nothing but the allocation
+        i -= 1
     return statements
 
 

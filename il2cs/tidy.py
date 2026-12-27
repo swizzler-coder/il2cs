@@ -84,7 +84,12 @@ class Tidy:
         lift.body = self.structs(self.objects(lift.body))
         self.settle()
         self.changed = False
-        lift.body = inlined.base(self, inlined.objects(self, lift.body))
+        for _ in range(12):
+            self.changed = False
+            lift.body = inlined.objects(self, lift.body)
+            if not self.changed: break
+            self.settle()
+        lift.body = inlined.base(self, lift.body)
         if self.changed: self.settle()
         lift.body = self.each(lift.body, self.loops)
         for _ in range(6):  # loops inside loops
