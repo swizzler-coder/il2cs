@@ -35,6 +35,31 @@ def walk(node):
         for x in node: yield from walk(x)
 
 
+PLUMBING = re.compile(r'il2cpp_|thunk_|(SUB|CONCAT|ZEXT|SEXT)\d|(SQRT|ABS|NAN|LOCK|UNLOCK|ROUND|FLOOR|CEIL)$')
+
+
+def contents(node):
+    """How many cases there are, and which functions are called and which texts are used, apart from what IL2CPP adds."""
+    cases, seen, left = 0, set(), [node]
+    while left:
+        x = left.pop()
+        if isinstance(x, tuple):
+            if x[0] == 'call' and x[1][0] == 'id':
+                if x[1][1] == 'il2cpp_init_metadata': continue
+                if not PLUMBING.match(x[1][1]): seen.add(x[1][1])
+            elif x[0] == 'id' and str(x[1]).startswith('StringLiteral_'): seen.add(x[1])
+            elif x[0] in ('case', 'default'): cases += 1
+            left += x[1:]
+        elif isinstance(x, list): left += x
+    return cases, seen
+
+
+def dropped(before, after):
+    """What the cleaning removed although it belongs to the original logic, or None. The comparison starts with the cleaned code, so it cannot see this itself."""
+    (a, x), (b, y) = contents(before), contents(after)
+    return ', '.join(sorted(x - y)) or (a > b and '%d of %d cases' % (a - b, a)) or None
+
+
 def rewrite(node, f):
     """Bottom-up copy of a tree with f applied to every tuple."""
     if isinstance(node, tuple): return f(tuple(rewrite(x, f) for x in node))

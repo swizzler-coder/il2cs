@@ -7,7 +7,7 @@ import re
 import sys
 import traceback
 from concurrent.futures import ProcessPoolExecutor
-from .clean import Cleaner, called, rewrite, strip_cast, walk
+from .clean import Cleaner, called, dropped, rewrite, strip_cast, walk
 from .cparse import ParseError, Parser
 from .flow import everything
 from .inlined import Constructor, Constructors
@@ -317,11 +317,13 @@ def lifted_from(world, names, item, text):
     if world.natives and '(code *)' in text: text = direct(world, text)
     f = Parser(text, world.names).function()
     body = Cleaner((lambda kind, n: world.generic_name(item, kind, n)) if item[1] or item[2] else None, world.runtime).run(f[4])
+    gone = dropped(f[4], body) if getattr(world, 'checking', False) else None
     f, body = whole_results(f, body)
     f = f[:3] + (list(f[3]) + sorted({('Object*', x[3][1], None) for x in walk(body) if x[0] == 'try'}), body)
     names.stand_in(item)
     l = Lift(world, names, item, expand(world, f))
     Tidy(l)
+    if gone and not getattr(l, 'lost', None): l.lost = gone
     return l
 
 
