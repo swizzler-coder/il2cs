@@ -59,6 +59,7 @@ class Data:
         self.still = set()  # structs that were handed over by value: nobody else knows them
         self.fixed = set()  # what never changes: readonly static fields
         self.seed, self.guess = seed, True  # do calls change what an unclear argument points at?
+        self.special = ()  # the numbers that the code asks for
 
     def tag(self, key):
         if key not in self.tags:
@@ -85,6 +86,7 @@ class Data:
         if kind == 'p' or kind == 'u8': return 0 if r.random() < 0.06 else self.object()
         if kind[0] == 'f': return encode(r.choice((0.0, 1.0, -1.0, 0.5, r.uniform(-9, 9), r.uniform(-9, 9), r.uniform(-900, 900), r.uniform(0, 1))), kind)
         if kind == 'length': return r.choice((0, 1, 2, 3, 4, 5, 7, r.randrange(12)))
+        if self.special and r.random() < 0.5: return encode(r.choice(self.special), kind)
         return encode(r.choice((0, 1, 1, 2, 3, 4, r.randrange(12), r.randrange(300), -1 if kind[0] == 'i' else 5)), kind)
 
     def value(self, kind):
@@ -525,6 +527,7 @@ class Machine:
         test = op in ('==', '!=', '<', '>', '<=', '>=')
         k = want or (self.shared_kind(n) if test else self.kind(n))
         if not isinstance(k, str): raise Stop('arithmetic on structs')
+        if test and k in ('u4', 'u8') and any(x.k == 'num' and isinstance(x.v, float) for x in map(strip, n.a)): k = 'f%s' % k[1]  # C does not say that these bits are a fraction
         if k == 'p': k = 'u8'
         a = self.as_kind(n.a[0], k)
         b = self.as_kind(n.a[1], k if op not in ('<<', '>>') else 'i4')
@@ -1132,14 +1135,29 @@ def compare(world, lift, seed):
         except (Differs, Stop): raise e
 
 
+def special(lift):
+    """The numbers in the cases of all switch statements and in comparisons, so that every branch is tried."""
+    if not hasattr(lift, 'special'):
+        out = set()
+
+        def look(n, asked):
+            if n.k == 'num' and asked and isinstance(n.v, int): out.add(n.v)
+            for a in n.a:
+                if isinstance(a, N): look(a, asked and n.k in ('cast', 'typed') or n.k == 'case' or n.k == 'bin' and n.v in ('==', '!=', '<', '<=', '>', '>='))
+        for s in everything(lift.start):
+            if s.k == 'case' or s.a: look(s, False)
+        lift.special = tuple(sorted(out)) if len(out) < 200 else ()
+    return lift.special
+
+
 def attempt(world, lift, seed, guess):
     data = Data(world, seed)
-    data.guess = guess
+    data.guess, data.special = guess, special(lift) if seed % 3 else ()
     first, result, error, values, private = original(world, data, lift)
     calls = sum(not e.free for e in first.trace)
     if seed % 2 and calls and any(s.k == 'try' for s in everything(lift.start)):  # one of the calls fails
         data = Data(world, seed)
-        data.guess = guess
+        data.guess, data.special = guess, special(lift) if seed % 3 else ()
         first, result, error, values, private = original(world, data, lift, seed * 7919 % calls)
     run = Run(data, first.trace)
     run.complete = first.complete

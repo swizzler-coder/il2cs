@@ -649,7 +649,7 @@ class Cleaner:
             while i < len(out):
                 if out[i][0] == 'goto':  # over code that nobody reaches
                     j = next((j for j in range(i + 1, len(out)) if any(x[0] == 'label' for x in walk(out[j]))), None)
-                    if j is not None and out[j] == ('label', out[i][1]): jumps[out[i][1]] -= 1; del out[i:j]
+                    if j is not None and out[j] == ('label', out[i][1]) and not any(x[0] in ('case', 'default') for x in out[i:j]): jumps[out[i][1]] -= 1; del out[i:j]
                 i += 1
             i = 0
             while i < len(out):
@@ -657,7 +657,7 @@ class Cleaner:
                 i += 1
                 if s[0] != 'label' or not jumps.get(s[1]): continue
                 j = next((j for j in range(len(out) - 1, i - 1, -1) if out[j] == ('goto', s[1])), None)
-                if j is None or self.breaks(out[i:j]) or self.continues(out[i:j]): continue
+                if j is None or self.breaks(out[i:j]) or self.continues(out[i:j]) or any(x[0] in ('case', 'default') for x in out[i:j]): continue
                 n = sum(x == ('goto', s[1]) for y in out[i:j + 1] for x in walk(y))
                 inner = again(out[i:j], s[1])
                 if not inner: continue

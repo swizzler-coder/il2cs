@@ -5,7 +5,7 @@ from .ecma import Assembly
 from .lift import Failure
 from .lower import N
 from .tidy import VECTORS
-from .verify import (FRAME, HEAP, KLASS, NOTHING, OWN, SIZE, TAG, CODE, STEP, Data, Differs, Machine, Run, Stop, Thrown, decode, encode, mask, original, signed)
+from .verify import (FRAME, HEAP, KLASS, NOTHING, OWN, SIZE, TAG, CODE, STEP, Data, Differs, Machine, Run, Stop, Thrown, decode, encode, mask, original, signed, special)
 
 FAULTS = {'System.' + k: (k, *more) for k, *more in (('NullReferenceException', 'null'), ('IndexOutOfRangeException', 'index', 'range'), ('InvalidCastException', 'badcast'), ('DivideByZeroException', 'division'),
                                                      ('ArrayTypeMismatchException',), ('OverflowException',))}
@@ -702,12 +702,12 @@ def attempt(library, lift, item, seed, guess, inside=False):
     world, where = library.w, library.compiled(item[0])
     if where is None: raise Stop('not compiled')
     data = Data(world, seed)
-    data.guess = guess
+    data.guess, data.special = guess, special(lift) if seed % 3 else ()
     first, result, error, values, private = original(world, data, lift)
     calls = sum(not e.free for e in first.trace)
     if seed % 2 and calls and any(s.k == 'try' for s in everything(lift.start)):
         data = Data(world, seed)
-        data.guess = guess
+        data.guess, data.special = guess, special(lift) if seed % 3 else ()
         first, result, error, values, private = original(world, data, lift, seed * 7919 % calls)
     run = Run(data, first.trace)
     run.complete = first.complete
