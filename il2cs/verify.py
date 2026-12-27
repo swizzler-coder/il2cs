@@ -495,6 +495,8 @@ class Machine:
     def shared_kind(self, n):
         """The kind in which two values are compared."""
         a, b = n.a
+        for x, y in ((a, b), (b, a)):  # tests of the exponent bits
+            if x.k == 'cast' and x.a[0].k == 'math' and x.a[0].v == 'ABS' and y.k == 'num' and isinstance(y.v, int) and y.v > 0x7F000000: return 'u8' if self.kind(x.a[0]) == 'f8' else 'u4'
         if self.l:
             l, w = self.l, self.w
             ta, tb = l.typ(a), l.typ(b)
